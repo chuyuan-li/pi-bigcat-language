@@ -14,7 +14,13 @@ import {
   resolveModelReference,
   resolveStoredModelReference
 } from './core.ts'
-import type { ApiEndpointConfig, Config, ThinkingTranslateMode, TranslateStyle } from './core.ts'
+import type {
+  ApiEndpointConfig,
+  Config,
+  InputTranslateMode,
+  ThinkingTranslateMode,
+  TranslateStyle
+} from './core.ts'
 import { fetchEndpointModels, testEndpointConnection } from './llm.ts'
 import {
   isEscapeKey,
@@ -33,12 +39,13 @@ export function updateStatus(ctx: ExtensionContext, cfg: Config): void {
   if (!ctx.hasUI) return
   const parts: string[] = []
   if (cfg.check === 'off') parts.push('✏ lang off')
-  if (cfg.inputTranslate) parts.push('⇄ in')
+  if (cfg.inputTranslate === 'preview') parts.push('⇄ preview')
+  else if (cfg.inputTranslate === 'submit') parts.push('⇄ in')
   if (cfg.auto) parts.push('🌐 auto')
   if (cfg.thinking !== 'off') parts.push(`💭 ${cfg.thinking}`)
   const active = getActiveEndpoint(cfg)
   if (active) parts.push(`⚡ ${active.name}`)
-  ctx.ui.setStatus(STATUS_KEY, parts.length > 0 ? parts.join('  ') : undefined)
+  ctx.ui.setStatus(STATUS_KEY, parts.length > 0 ? parts.join(' · ') : undefined)
 }
 
 /** Warn when a host model override defeats the whole point of context mode. */
@@ -144,7 +151,7 @@ async function runEndpointTestAndNotify(
 }
 
 const LANG_USAGE =
-  'Usage: /lang (menu) | /lang check off|on|context | /lang auto|input|context|tutor on|off | /lang thinking off|final|all | /lang style bilingual|translated | /lang native|learning <code> | /lang model [ref|default] | /lang api [host|<name>|set <name> <baseUrl> <model> [apiKey]|test [name]|remove <name>]'
+  'Usage: /lang (menu) | /lang check off|on|context | /lang input off|submit|preview (on=preview) | /lang auto|context|tutor on|off | /lang thinking off|final|all | /lang style bilingual|translated | /lang native|learning <code> | /lang model [ref|default] | /lang api [host|<name>|set <name> <baseUrl> <model> [apiKey]|test [name]|remove <name>]'
 
 const LANGUAGE_PRESETS: ReadonlyArray<{ code: string; name: string }> = [
   { code: 'en', name: 'English' },
@@ -171,7 +178,7 @@ const CUSTOM_MODEL = '__custom_model__'
 const LANG_VALUE_COMPLETIONS: Record<string, string[]> = {
   check: ['off', 'on', 'context'],
   auto: ['on', 'off'],
-  input: ['on', 'off'],
+  input: ['off', 'submit', 'preview', 'on'],
   thinking: ['off', 'final', 'all'],
   style: ['bilingual', 'translated'],
   context: ['on', 'off'],
@@ -202,25 +209,17 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
     updateStatus(ctx, cfg)
   }
 
-  /** Apply an `auto`/`input`/`context`/`tutor` toggle; shared by the menu and the direct command. */
+  /** Apply an `auto`/`context`/`tutor` toggle; shared by the menu and the direct command. */
   const applyToggle = (
     ctx: ExtensionContext,
     cfg: Config,
-    key: 'auto' | 'input' | 'context' | 'tutor',
+    key: 'auto' | 'context' | 'tutor',
     on: boolean
   ) => {
     if (key === 'tutor') {
       cfg.tutor = on
       // The shared widget may be showing a tutor panel right now; clear it.
       if (!on) deps.disableReview(ctx)
-    } else if (key === 'input') {
-      cfg.inputTranslate = on
-      if (on && !cfg.model && !getActiveEndpoint(cfg)) {
-        ctx.ui.notify(
-          'input translate uses the session model — consider a fast local model via /lang api (e.g. LM Studio hy-mt3-1.8b)',
-          'info'
-        )
-      }
     } else if (key === 'auto') {
       cfg.auto = on
       if (on && !cfg.model && !getActiveEndpoint(cfg)) {
@@ -232,6 +231,18 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
     } else {
       cfg.context = on
       if (on) warnOnCacheMismatch(ctx, cfg)
+    }
+    saveConfig(cfg)
+    updateStatus(ctx, cfg)
+  }
+
+  const applyInputMode = (ctx: ExtensionContext, cfg: Config, mode: InputTranslateMode) => {
+    cfg.inputTranslate = mode
+    if (mode !== 'off' && !cfg.model && !getActiveEndpoint(cfg)) {
+      ctx.ui.notify(
+        'input translate uses the session model — consider a fast local model via /lang api (e.g. LM Studio hy-mt3-1.8b)',
+        'info'
+      )
     }
     saveConfig(cfg)
     updateStatus(ctx, cfg)
@@ -541,7 +552,7 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
             : step.kind === 'inputBaseUrl'
               ? ` Base URL for ${draftName} (e.g. http://127.0.0.1:1234/v1):`
               : ` ${step.hint}`
-        return [header, '', theme.fg('muted', promptLabel), ...input.render(width)]
+        return [header, '', theme.fg('muted', promptLabel), ...input.render(width, theme)]
       },
       invalidate: () => {},
       handleInput: (data: string) => {
@@ -624,7 +635,7 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
               ? list.render(width)
               : [
                   theme.fg('muted', ' Language code (enter to confirm, esc to go back):'),
-                  ...input.render(width)
+                  ...input.render(width, theme)
                 ])
           ],
           invalidate: () => {},
@@ -660,6 +671,7 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
       const items: MenuSettingItem[] = [
         {
           id: 'check',
+          section: '输入与写作',
           label: 'Writing check & tutor',
           currentValue: cfg.check,
           values: ['off', 'on', 'context'],
@@ -677,13 +689,14 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
         {
           id: 'input',
           label: 'Translate input',
-          currentValue: cfg.inputTranslate ? 'on' : 'off',
-          values: ['on', 'off'],
+          currentValue: cfg.inputTranslate,
+          values: ['off', 'submit', 'preview'],
           description:
-            'Translate native-language prompts into your learning language before sending to the model (shows original + translation; model receives only the learning language)'
+            'Translate native-language prompts into your learning language: "preview" shows a live translation above the editor while typing (0ms send); "submit" translates on Enter only'
         },
         {
           id: 'auto',
+          section: '回复与思考',
           label: 'Auto-translate reply',
           currentValue: cfg.auto ? 'on' : 'off',
           values: ['on', 'off'],
@@ -715,6 +728,7 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
         },
         {
           id: 'native',
+          section: '语言与接口',
           label: 'Native language',
           currentValue: cfg.native,
           description: 'Translation target and explanation language',
@@ -762,7 +776,9 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
         (id, newValue) => {
           if (id === 'check') {
             applyCheckMode(ctx, cfg, newValue as Config['check'])
-          } else if (id === 'auto' || id === 'input' || id === 'context' || id === 'tutor') {
+          } else if (id === 'input') {
+            applyInputMode(ctx, cfg, newValue as InputTranslateMode)
+          } else if (id === 'auto' || id === 'context' || id === 'tutor') {
             applyToggle(ctx, cfg, id, newValue === 'on')
           } else if (id === 'thinking') {
             applyThinkingMode(ctx, cfg, newValue as ThinkingTranslateMode)
@@ -837,7 +853,7 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
       const show = () => {
         const backend = formatActiveEndpointValue(cfg)
         ctx.ui.notify(
-          `learning=${cfg.learning}  native=${cfg.native}  api=${backend}  model=${cfg.model ?? 'default'}  check=${cfg.check}  tutor=${cfg.tutor ? 'on' : 'off'}  input=${cfg.inputTranslate ? 'on' : 'off'}  auto=${cfg.auto ? 'on' : 'off'}  thinking=${cfg.thinking}  style=${cfg.style}  context=${cfg.context ? 'on' : 'off'}`,
+          `learning=${cfg.learning}  native=${cfg.native}  api=${backend}  model=${cfg.model ?? 'default'}  check=${cfg.check}  tutor=${cfg.tutor ? 'on' : 'off'}  input=${cfg.inputTranslate}  auto=${cfg.auto ? 'on' : 'off'}  thinking=${cfg.thinking}  style=${cfg.style}  context=${cfg.context ? 'on' : 'off'}`,
           'info'
         )
       }
@@ -864,7 +880,6 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
           applyCheckMode(ctx, cfg, value)
           break
         case 'auto':
-        case 'input':
         case 'context':
         case 'tutor':
           if (value !== 'on' && value !== 'off') {
@@ -873,6 +888,20 @@ export function registerLangSettings(pi: ExtensionAPI, deps: SettingsDeps): void
           }
           applyToggle(ctx, cfg, sub, value === 'on')
           break
+        case 'input': {
+          const normalized: InputTranslateMode | undefined =
+            value === 'on'
+              ? 'preview'
+              : value === 'off' || value === 'submit' || value === 'preview'
+                ? value
+                : undefined
+          if (!normalized) {
+            ctx.ui.notify('Usage: /lang input off|submit|preview (on = preview)', 'warning')
+            return
+          }
+          applyInputMode(ctx, cfg, normalized)
+          break
+        }
         case 'thinking':
           if (value !== 'off' && value !== 'final' && value !== 'all') {
             ctx.ui.notify('Usage: /lang thinking off|final|all', 'warning')

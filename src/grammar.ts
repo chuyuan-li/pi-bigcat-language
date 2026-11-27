@@ -16,7 +16,7 @@ import { buildReviewPrompt, parseReviewResult, shouldSkipCheck } from './core.ts
 import { addCards, loadCards, saveCards } from './flashcards.ts'
 import type { ForkContext } from './llm.ts'
 import { resolveLlmTarget, runTargetLlm } from './llm.ts'
-import { createRowsBox, wrapLines } from './tui.ts'
+import { createPanelCard, wrapLines } from './tui.ts'
 import { showTutorWidget } from './tutor.ts'
 
 const WIDGET_KEY = 'language-learn'
@@ -32,18 +32,26 @@ function showCheckWidget(
   rephrase: string | undefined
 ): void {
   ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) =>
-    createRowsBox((width) => {
-      const lines: string[] = [theme.fg('accent', theme.bold('✏ Writing check'))]
-      for (const item of items) {
-        lines.push(
-          `${theme.fg('error', `"${item.wrong}"`)} → ${theme.fg('success', `"${item.right}"`)}  ${theme.fg('dim', item.reason)}`
-        )
+    createPanelCard(
+      {
+        title: theme.fg('accent', theme.bold('✏ Writing check')),
+        borderColor: 'dim',
+        theme
+      },
+      (width) => {
+        const lines: string[] = []
+        for (const item of items) {
+          lines.push(
+            `${theme.fg('error', `"${item.wrong}"`)} → ${theme.fg('success', `"${item.right}"`)}  ${theme.fg('dim', item.reason)}`
+          )
+        }
+        if (rephrase) {
+          if (lines.length > 0) lines.push('')
+          lines.push(`${theme.fg('accent', '◇')} ${theme.fg('muted', rephrase)}`)
+        }
+        return wrapLines(lines, width)
       }
-      if (rephrase) {
-        lines.push(`${theme.fg('dim', '◇')} ${theme.fg('muted', rephrase)}`)
-      }
-      return wrapLines(lines, width)
-    })
+    )
   )
 }
 
@@ -138,7 +146,7 @@ export function registerReview(
     if (!ctx.hasUI || ctx.mode !== 'tui') return
 
     const cfg = loadConfig()
-    if (cfg.check === 'off' || cfg.inputTranslate) return
+    if (cfg.check === 'off' || cfg.inputTranslate !== 'off') return
 
     const text = event.text.trim()
     if (shouldSkipCheck(text)) return

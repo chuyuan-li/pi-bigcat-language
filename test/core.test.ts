@@ -965,12 +965,20 @@ describe('assistantThinkingText & thinking translation helpers', () => {
 })
 
 describe('normalizeStoredConfig (thinking, style, endpoints)', () => {
-  it('defaults thinking to off, style to bilingual, and no activeEndpoint', () => {
+  it('defaults thinking to off, style to bilingual, inputTranslate to off, and no activeEndpoint', () => {
     const cfg = normalizeStoredConfig({})
     expect(cfg.thinking).toBe('off')
     expect(cfg.style).toBe('bilingual')
+    expect(cfg.inputTranslate).toBe('off')
     expect(cfg.activeEndpoint).toBeUndefined()
     expect(cfg.endpoints).toBeUndefined()
+  })
+
+  it('migrates legacy boolean inputTranslate: true to preview and keeps submit/preview/off', () => {
+    expect(normalizeStoredConfig({ inputTranslate: true }).inputTranslate).toBe('preview')
+    expect(normalizeStoredConfig({ inputTranslate: false }).inputTranslate).toBe('off')
+    expect(normalizeStoredConfig({ inputTranslate: 'submit' }).inputTranslate).toBe('submit')
+    expect(normalizeStoredConfig({ inputTranslate: 'preview' }).inputTranslate).toBe('preview')
   })
 
   it('preserves valid thinking/style and sanitizes endpoints', () => {

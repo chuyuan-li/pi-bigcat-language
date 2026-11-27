@@ -10,6 +10,9 @@ export type CheckMode = 'off' | 'on' | 'context'
 /** Thinking translation mode: off, final reply only, or every turn including tool-call turns. */
 export type ThinkingTranslateMode = 'off' | 'final' | 'all'
 
+/** User input translation mode: off, translate on submit only, or live preview while typing + cached submit. */
+export type InputTranslateMode = 'off' | 'submit' | 'preview'
+
 /** Reply translation card presentation. */
 export type TranslateStyle = 'bilingual' | 'translated'
 
@@ -33,8 +36,8 @@ export interface Config {
   /** Writing check & tutor mode. 'context' costs a session cache read on every reviewed message. */
   check: CheckMode
   auto: boolean
-  /** Translate native-language user prompts into learning language before sending to the model. */
-  inputTranslate: boolean
+  /** Translate native-language user prompts into learning language: off, on submit, or live preview while typing. */
+  inputTranslate: InputTranslateMode
   /** Translate model thinking blocks: off, final reply only, or every turn. */
   thinking: ThinkingTranslateMode
   /** Reply translation card style: bilingual (original + translation) or translated only. */
@@ -101,13 +104,26 @@ function normalizeEndpointConfig(raw: unknown): ApiEndpointConfig | undefined {
  * `enabled: boolean` field from configs written before the writing check
  * became tri-state.
  */
-export function normalizeStoredConfig(raw: Partial<Config> & { enabled?: boolean }): Config {
+export function normalizeStoredConfig(
+  raw: Partial<Omit<Config, 'inputTranslate'>> & {
+    enabled?: boolean
+    inputTranslate?: InputTranslateMode | boolean
+  }
+): Config {
   const check: CheckMode =
     raw.check === 'off' || raw.check === 'on' || raw.check === 'context'
       ? raw.check
       : raw.enabled === false
         ? 'off'
         : 'on'
+  const inputTranslate: InputTranslateMode =
+    raw.inputTranslate === 'off' ||
+    raw.inputTranslate === 'submit' ||
+    raw.inputTranslate === 'preview'
+      ? raw.inputTranslate
+      : raw.inputTranslate === true
+        ? 'preview'
+        : 'off'
   const thinking: ThinkingTranslateMode =
     raw.thinking === 'off' || raw.thinking === 'final' || raw.thinking === 'all'
       ? raw.thinking
@@ -139,7 +155,7 @@ export function normalizeStoredConfig(raw: Partial<Config> & { enabled?: boolean
     model: typeof raw.model === 'string' ? raw.model : undefined,
     check,
     auto: raw.auto === true,
-    inputTranslate: raw.inputTranslate === true,
+    inputTranslate,
     thinking,
     style,
     context: raw.context === true,
@@ -212,6 +228,8 @@ export interface TranslationCard {
   segments?: CardSegment[]
   /** Translated thinking content (plain translation, without grammar notes). */
   thinking?: string
+  /** Optional subtle footer metadata (which backend/model translated it and elapsed ms). */
+  meta?: { model: string; ms?: number }
 }
 
 export const MAX_CHECK_CHARS = 1500

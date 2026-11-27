@@ -46,13 +46,22 @@ import type { ForkContext, LlmTarget } from './llm.ts'
 import { resolveLlmTarget, runTargetLlm } from './llm.ts'
 import { STATUS_KEY, updateStatus } from './settings.ts'
 import type { SimpleTheme } from './tui.ts'
-import { createRowsBox, renderMarkdownLines, wrapLines } from './tui.ts'
+import {
+  createAccentRail,
+  createPanelCard,
+  renderMarkdownLines,
+  wrapLine,
+  wrapLines
+} from './tui.ts'
 
 const ENTRY_TYPE = 'lang-translation'
 const THINKING_WIDGET_KEY = 'lang-thinking'
 const INPUT_WIDGET_KEY = 'lang-input-origin'
+const INPUT_PREVIEW_WIDGET_KEY = 'lang-input-preview'
 const MAX_SEEN_KEYS = 64
 const INPUT_TRANSLATE_TIMEOUT_MS = 10000
+const INPUT_POLL_MS = 250
+const INPUT_PREVIEW_DEBOUNCE_MS = 450
 
 export interface TranslateDeps {
   /** Fork of the main session's last LLM request, for context mode. */
@@ -118,10 +127,16 @@ function formatThinkingSteps(steps: readonly string[]): string | undefined {
   return nonEmpty.map((step, i) => `**[${i + 1}]** ${step}`).join('\n\n')
 }
 
+function formatCardFooter(meta?: { model: string; ms?: number }): string | undefined {
+  if (!meta?.model) return undefined
+  return meta.ms !== undefined ? `⚡ ${meta.model} · ${meta.ms}ms` : `⚡ ${meta.model}`
+}
+
 function showLiveThinkingWidget(
   ctx: ExtensionContext,
   native: string,
-  steps: readonly (string | undefined)[]
+  steps: readonly (string | undefined)[],
+  modelLabel?: string
 ): void {
   if (!ctx.hasUI) return
   const completed = steps
@@ -129,15 +144,18 @@ function showLiveThinkingWidget(
     .filter((item): item is { index: number; text: string } => item !== undefined)
   if (completed.length === 0) return
   const latest = completed.at(-1)!
-  const title =
-    completed.length > 1
-      ? `💭 ${thinkingTranslationLabel(native)} (#${latest.index})`
-      : `💭 ${thinkingTranslationLabel(native)}`
+  const meta =
+    completed.length > 1 ? `#${latest.index}${modelLabel ? ` · ${modelLabel}` : ''}` : modelLabel
   ctx.ui.setWidget(THINKING_WIDGET_KEY, (_tui, theme) =>
-    createRowsBox((width) => [
-      theme.fg('muted', theme.bold(title)),
-      ...renderMarkdownLines(latest.text, width, theme)
-    ])
+    createPanelCard(
+      {
+        title: theme.fg('muted', theme.bold(`💭 ${thinkingTranslationLabel(native)}`)),
+        meta,
+        borderColor: 'dim',
+        theme
+      },
+      (width) => renderMarkdownLines(latest.text, width, theme)
+    )
   )
 }
 
@@ -146,8 +164,44 @@ function showInputOriginWidget(ctx: ExtensionContext, original: string): void {
   const singleLine = original.replace(/\s+/g, ' ').trim()
   const preview = singleLine.length > 120 ? `${singleLine.slice(0, 117)}…` : singleLine
   ctx.ui.setWidget(INPUT_WIDGET_KEY, (_tui, theme) =>
-    createRowsBox((width) =>
-      wrapLines([`${theme.fg('accent', '⇄ 原文')} ${theme.fg('muted', preview)}`], width)
+    createAccentRail({ railChar: '│', railColor: 'dim', theme }, (width) =>
+      wrapLines([`${theme.fg('dim', '⇄ 原文')}  ${theme.fg('muted', preview)}`], width)
+    )
+  )
+}
+
+function showInputPreviewWidget(
+  ctx: ExtensionContext,
+  text: string,
+  state: 'loading' | 'ready',
+  opts?: { learning?: string; modelLabel?: string; ms?: number }
+): void {
+  if (!ctx.hasUI) return
+  ctx.ui.setWidget(INPUT_PREVIEW_WIDGET_KEY, (_tui, theme) =>
+    createAccentRail(
+      {
+        railChar: '┃',
+        railColor: state === 'ready' ? 'accent' : 'dim',
+        theme,
+        bg: theme.bg ? (line) => theme.bg!('customMessageBg', line) : undefined
+      },
+      (width) => {
+        if (state === 'loading') {
+          const tag = opts?.modelLabel ? `  ${theme.fg('dim', opts.modelLabel)}` : ''
+          return wrapLine(
+            `${theme.fg('accent', '⇄ 英文预览')}  ${theme.fg('muted', '◌ 翻译中…')}${tag}`,
+            width
+          )
+        }
+        const metaParts = [
+          opts?.learning,
+          opts?.ms !== undefined ? `${opts.ms}ms` : undefined,
+          'Enter 0ms 直发'
+        ].filter(Boolean)
+        const header = `${theme.fg('accent', theme.bold('⇄ 英文预览'))}  ${theme.fg('dim', metaParts.join(' · '))}`
+        const bodyLines = wrapLine(theme.fg('success', text), width)
+        return [header, ...bodyLines]
+      }
     )
   )
 }
@@ -161,34 +215,61 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
   let liveThinkingSteps: Array<string | undefined> = []
   let pendingThinkingTasks: Promise<void>[] = []
   let pendingReplyTask: Promise<ReplyPayload | undefined> | undefined
+  let runTargetLabel: string | undefined
+  let runStartedAt = 0
+  let previewCache:
+    | { source: string; translated: string; targetLabel: string; learning: string; ms?: number }
+    | undefined
+  let previewPollTimer: ReturnType<typeof setInterval> | undefined
+  let previewDebounceTimer: ReturnType<typeof setTimeout> | undefined
+  let previewAbort: AbortController | undefined
+  let lastObservedDraft = ''
+  let previewWidgetVisible = false
 
-  // omp renamed registerEntryRenderer -> registerMessageRenderer (same renderer
-  // contract: receives the entry, options, and theme, returns a RowsComponent).
+  // Pi 1.0 card renderer: sleek rounded panel card with clean typography and optional metadata footer.
   const cardRenderer = (data: TranslationCard | undefined, theme: SimpleTheme | undefined) => {
     if (!data) return undefined
     const thinking = data.thinking?.trim()
     const replyMarkdown = data.segments ? cardMarkdown(data.segments) : data.text?.trim()
     if (!thinking && !replyMarkdown) return undefined
 
-    return createRowsBox(
+    const primaryLabel = replyMarkdown
+      ? `🌐 ${translationLabel(data.native)}`
+      : `💭 ${thinkingTranslationLabel(data.native)}`
+    const styledTitle = theme
+      ? theme.fg(replyMarkdown ? 'accent' : 'muted', theme.bold(primaryLabel))
+      : primaryLabel
+    const footerText = formatCardFooter(data.meta)
+
+    return createPanelCard(
+      {
+        title: styledTitle,
+        meta: data.segments ? 'bilingual' : undefined,
+        borderColor: replyMarkdown ? 'accent' : 'dim',
+        theme,
+        bg: theme?.bg ? (line) => theme.bg!('customMessageBg', line) : undefined,
+        footer: footerText ? (theme ? theme.fg('dim', footerText) : footerText) : undefined
+      },
       (width) => {
         const lines: string[] = []
-        if (thinking) {
+        if (thinking && replyMarkdown) {
           const label = `💭 ${thinkingTranslationLabel(data.native)}`
           lines.push(theme ? theme.fg('muted', theme.bold(label)) : label)
           lines.push(...renderMarkdownLines(thinking, width, theme))
-          if (replyMarkdown) lines.push('')
+          lines.push('')
+          lines.push(
+            theme
+              ? theme.fg('dim', '─'.repeat(Math.min(width, 36)))
+              : '─'.repeat(Math.min(width, 36))
+          )
+          lines.push('')
+        } else if (thinking) {
+          lines.push(...renderMarkdownLines(thinking, width, theme))
         }
         if (replyMarkdown) {
-          const label = `🌐 ${translationLabel(data.native)}`
-          lines.push(theme ? theme.fg('accent', theme.bold(label)) : label)
           lines.push(...renderMarkdownLines(replyMarkdown, width, theme))
         }
         return lines
-      },
-      {
-        padX: 1,
-        bg: theme?.bg ? (line) => theme.bg!('customMessageBg', line) : undefined
       }
     )
   }
@@ -218,16 +299,20 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
     if (isOmp) {
       const sections: string[] = []
       if (card.thinking) {
-        sections.push(`**💭 ${thinkingTranslationLabel(card.native)}**\n\n${card.thinking}`)
+        sections.push(`#### 💭 ${thinkingTranslationLabel(card.native)}\n\n${card.thinking}`)
       }
       const replyMd = card.segments ? cardMarkdown(card.segments) : card.text
       if (replyMd) {
-        sections.push(`**🌐 ${translationLabel(card.native)}**\n\n${replyMd}`)
+        const suffix = card.segments ? ' · 双语对照' : ''
+        sections.push(`#### 🌐 ${translationLabel(card.native)}${suffix}\n\n${replyMd}`)
       }
+      const footer = formatCardFooter(card.meta)
+      const body = sections.join('\n\n---\n\n')
+      const content = footer ? `${body}\n\n*${footer}*` : body
       // `excludeFromContext` is supported natively by omp; cast keeps Pi 1.0 types clean.
       const msg = {
         customType: ENTRY_TYPE,
-        content: sections.join('\n\n---\n\n'),
+        content,
         display: true,
         excludeFromContext: true,
         details: card
@@ -355,6 +440,7 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
 
     const statusLabel = opts.replySource ? '🌐 translating…' : '💭 translating…'
     ctx.ui.setStatus(STATUS_KEY, statusLabel)
+    const startedAt = Date.now()
     try {
       // Standalone OpenAI-compatible endpoints never replay the host session prefix.
       const fork = target.kind === 'host' && cfg.context ? deps.makeFork(ctx) : undefined
@@ -371,7 +457,8 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
         native: cfg.native,
         ...(thinkingResult ? { thinking: thinkingResult } : {}),
         ...(replyResult?.segments ? { segments: replyResult.segments } : {}),
-        ...(replyResult?.text ? { text: replyResult.text } : {})
+        ...(replyResult?.text ? { text: replyResult.text } : {}),
+        meta: { model: target.label, ms: Date.now() - startedAt }
       }
 
       if (card.thinking || card.segments || card.text) {
@@ -393,19 +480,164 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
     }
   }
 
+  const clearPreviewTimers = () => {
+    if (previewDebounceTimer) {
+      clearTimeout(previewDebounceTimer)
+      previewDebounceTimer = undefined
+    }
+    previewAbort?.abort()
+    previewAbort = undefined
+  }
+
+  const hidePreviewWidget = (ctx: ExtensionContext) => {
+    if (!previewWidgetVisible) return
+    previewWidgetVisible = false
+    if (ctx.hasUI) ctx.ui.setWidget(INPUT_PREVIEW_WIDGET_KEY, undefined)
+  }
+
+  const stopPreviewWatcher = (ctx?: ExtensionContext) => {
+    clearPreviewTimers()
+    if (previewPollTimer) {
+      clearInterval(previewPollTimer)
+      previewPollTimer = undefined
+    }
+    lastObservedDraft = ''
+    if (ctx) hidePreviewWidget(ctx)
+  }
+
+  const startPreviewWatcher = (ctx: ExtensionContext) => {
+    stopPreviewWatcher(ctx)
+    if (!ctx.hasUI || ctx.mode !== 'tui') return
+    if (typeof ctx.ui.getEditorText !== 'function') return
+
+    const timer = setInterval(() => {
+      const cfg = loadConfig()
+      if (cfg.inputTranslate !== 'preview') {
+        clearPreviewTimers()
+        hidePreviewWidget(ctx)
+        lastObservedDraft = ''
+        return
+      }
+
+      let rawDraft = ''
+      try {
+        rawDraft = ctx.ui.getEditorText() ?? ''
+      } catch {
+        return
+      }
+      const draft = rawDraft.trim()
+      if (draft === lastObservedDraft) return
+      lastObservedDraft = draft
+
+      clearPreviewTimers()
+      if (!draft || !shouldTranslateUserInput(draft, cfg)) {
+        hidePreviewWidget(ctx)
+        return
+      }
+
+      const target = resolveLlmTarget(ctx, cfg)
+      if (!target) {
+        hidePreviewWidget(ctx)
+        return
+      }
+
+      if (
+        previewCache &&
+        previewCache.source === draft &&
+        previewCache.targetLabel === target.label &&
+        previewCache.learning === cfg.learning
+      ) {
+        previewWidgetVisible = true
+        showInputPreviewWidget(ctx, previewCache.translated, 'ready', {
+          learning: cfg.learning,
+          modelLabel: target.label,
+          ms: previewCache.ms
+        })
+        return
+      }
+
+      previewDebounceTimer = setTimeout(() => {
+        previewDebounceTimer = undefined
+        const latestCfg = loadConfig()
+        if (latestCfg.inputTranslate !== 'preview') return
+        const latestTarget = resolveLlmTarget(ctx, latestCfg)
+        if (!latestTarget) return
+
+        const controller = new AbortController()
+        previewAbort = controller
+        previewWidgetVisible = true
+        const startedAt = Date.now()
+        showInputPreviewWidget(ctx, '', 'loading', { modelLabel: latestTarget.label })
+
+        const prompt = isHyMt3Model(latestTarget.modelId)
+          ? buildHyMt3InputTranslatePrompt(draft, latestCfg)
+          : buildInputTranslatePrompt(draft, latestCfg)
+
+        void runTargetLlm(ctx, latestTarget, prompt, controller.signal)
+          .then((translated) => {
+            if (controller.signal.aborted || lastObservedDraft !== draft) return
+            const cleaned = translated?.trim()
+            if (cleaned && cleaned !== draft) {
+              const ms = Date.now() - startedAt
+              previewCache = {
+                source: draft,
+                translated: cleaned,
+                targetLabel: latestTarget.label,
+                learning: latestCfg.learning,
+                ms
+              }
+              previewWidgetVisible = true
+              showInputPreviewWidget(ctx, cleaned, 'ready', {
+                learning: latestCfg.learning,
+                modelLabel: latestTarget.label,
+                ms
+              })
+            } else {
+              hidePreviewWidget(ctx)
+            }
+          })
+          .catch(() => {
+            if (!controller.signal.aborted && lastObservedDraft === draft) {
+              hidePreviewWidget(ctx)
+            }
+          })
+      }, INPUT_PREVIEW_DEBOUNCE_MS)
+      previewDebounceTimer.unref?.()
+    }, INPUT_POLL_MS)
+
+    timer.unref?.()
+    previewPollTimer = timer
+  }
+
+  const ensurePreviewWatcher = (ctx: ExtensionContext) => {
+    if (!previewPollTimer) startPreviewWatcher(ctx)
+  }
+
+  pi.on('session_start', (_event, ctx) => {
+    startPreviewWatcher(ctx)
+  })
+
+  pi.on('session_shutdown', (_event, ctx) => {
+    stopPreviewWatcher(ctx)
+  })
+
   /**
-   * Input translation: when `/lang input on` is active and the user types in
-   * their native language, translate into `cfg.learning` before sending to the
-   * model so the model always sees the learning language while the user sees
-   * both their original prompt and the translated prompt.
+   * Input translation: when `/lang input submit|preview` is active and the user
+   * types in their native language, translate into `cfg.learning` before sending
+   * to the model. Reuses the live preview cache in 0ms when available.
    */
   pi.on('input', async (event, ctx) => {
     const source = event.source as string | undefined
     if (source && source !== 'interactive' && source !== 'tui') return undefined
     if (!ctx.hasUI || ctx.mode !== 'tui') return undefined
 
+    ensurePreviewWatcher(ctx)
+    clearPreviewTimers()
+    hidePreviewWidget(ctx)
+    lastObservedDraft = ''
+
     const cfg = loadConfig()
-    if (!cfg.inputTranslate) {
+    if (cfg.inputTranslate === 'off') {
       ctx.ui.setWidget(INPUT_WIDGET_KEY, undefined)
       return undefined
     }
@@ -419,6 +651,25 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
     if (!target) return undefined
 
     const trimmed = event.text.trim()
+
+    // Instant 0ms path: reuse translation already computed by the live preview.
+    if (
+      previewCache &&
+      previewCache.source === trimmed &&
+      previewCache.targetLabel === target.label &&
+      previewCache.learning === cfg.learning
+    ) {
+      const cached = previewCache.translated
+      previewCache = undefined
+      showInputOriginWidget(ctx, trimmed)
+      return {
+        action: 'transform',
+        handled: false,
+        text: cached,
+        images: event.images
+      } as unknown as { action: 'transform'; text: string; images?: typeof event.images }
+    }
+
     const useHyMt3 = isHyMt3Model(target.modelId)
     const prompt = useHyMt3
       ? buildHyMt3InputTranslatePrompt(trimmed, cfg)
@@ -518,6 +769,8 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
 
       const target = resolveLlmTarget(ctx, cfg)
       if (!target) return
+      runTargetLabel = target.label
+      if (runStartedAt === 0) runStartedAt = Date.now()
 
       const stepIndex = liveThinkingSteps.length
       liveThinkingSteps.push(undefined)
@@ -527,7 +780,7 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
         .then((translated) => {
           if (!translated || runId !== ompRunSeq) return
           liveThinkingSteps[stepIndex] = translated
-          showLiveThinkingWidget(ctx, cfg.native, liveThinkingSteps)
+          showLiveThinkingWidget(ctx, cfg.native, liveThinkingSteps, target.label)
         })
         .catch(() => {
           // silent in auto mode
@@ -536,11 +789,14 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
     }
 
     pi.on('agent_start', (_event, ctx) => {
+      ensurePreviewWatcher(ctx)
       agentBusy = true
       ompRunSeq++
       liveThinkingSteps = []
       pendingThinkingTasks = []
       pendingReplyTask = undefined
+      runTargetLabel = undefined
+      runStartedAt = 0
       if (ctx.hasUI) ctx.ui.setWidget(THINKING_WIDGET_KEY, undefined)
     })
 
@@ -575,6 +831,8 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
         ) {
           const target = resolveLlmTarget(ctx, cfg)
           if (target) {
+            runTargetLabel = target.label
+            if (runStartedAt === 0) runStartedAt = Date.now()
             const fork = target.kind === 'host' && cfg.context ? deps.makeFork(ctx) : undefined
             pendingReplyTask = translateReplyText(text, cfg, ctx, target, fork).catch(
               () => undefined
@@ -616,7 +874,15 @@ export function registerTranslation(pi: ExtensionAPI, deps: TranslateDeps): void
             native: cfg.native,
             ...(combinedThinking ? { thinking: combinedThinking } : {}),
             ...(replyResult?.segments ? { segments: replyResult.segments } : {}),
-            ...(replyResult?.text ? { text: replyResult.text } : {})
+            ...(replyResult?.text ? { text: replyResult.text } : {}),
+            ...(runTargetLabel
+              ? {
+                  meta: {
+                    model: runTargetLabel,
+                    ms: runStartedAt > 0 ? Date.now() - runStartedAt : undefined
+                  }
+                }
+              : {})
           }
           if (card.thinking || card.segments || card.text) {
             ctx.ui.setWidget(THINKING_WIDGET_KEY, undefined)

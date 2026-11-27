@@ -1,5 +1,5 @@
 /**
- * Minimal rows-based TUI primitives compatible with both omp (reactive pi-tui,
+ * Modern rows-based TUI primitives compatible with both omp (reactive pi-tui,
  * which accepts `{ render(width): string[], invalidate(), handleInput?(data) }`
  * objects without importing `@earendil-works/pi-tui`) and pi 1.0.
  */
@@ -28,12 +28,13 @@ export interface MenuSettingItem {
   currentValue: string
   values?: string[]
   description?: string
+  /** Optional group header displayed above this item in the settings menu. */
+  section?: string
   submenu?: (currentValue: string, done: (selectedValue?: string) => void) => RowsComponent
 }
 
 // eslint-disable-next-line no-control-regex -- stripping ANSI SGR sequences for display width
 const ANSI_RE = /\x1b\[[0-9;]*m/g
-
 const CSI = '\x1b['
 
 function csiBody(data: string): string | undefined {
@@ -139,7 +140,6 @@ export function wrapLine(line: string, maxWidth: number): string[] {
   const limit = Math.max(8, maxWidth)
   if (visibleWidth(line) <= limit) return [line]
 
-  // Tokenize into ANSI sequences, whitespace runs, CJK wide chars, and non-space word runs.
   const tokens: Array<{ raw: string; width: number; isAnsi: boolean; isSpace: boolean }> = []
   let i = 0
   while (i < line.length) {
@@ -163,7 +163,6 @@ export function wrapLine(line: string, maxWidth: number): string[] {
       i += ch.length
       continue
     }
-    // Collect a contiguous Latin/symbol word token so it wraps cleanly as a unit.
     let word = ''
     let wordW = 0
     while (i < line.length) {
@@ -216,7 +215,6 @@ export function wrapLine(line: string, maxWidth: number): string[] {
       currentWidth += tok.width
       continue
     }
-    // Word itself exceeds `limit`: hard-wrap by character.
     for (const ch of tok.raw) {
       const cw = charWidth(ch)
       if (currentWidth + cw > limit && currentWidth > 0) flush()
@@ -250,9 +248,113 @@ function padRow(row: string, width: number): string {
   return pad > 0 ? `${row}${' '.repeat(pad)}` : row
 }
 
+/** Build a titled horizontal rule: `╭─ title ───────╮` (or muted border). */
+export function buildTopBorder(
+  title: string,
+  width: number,
+  theme?: SimpleTheme,
+  borderColor = 'dim',
+  meta?: string
+): string {
+  const boxW = Math.max(16, width)
+  const left = `╭─ ${title} `
+  const right = meta ? ` ${meta} ─╮` : '╮'
+  const fillLen = Math.max(1, boxW - visibleWidth(left) - visibleWidth(right))
+  const rule = '─'.repeat(fillLen)
+  const color = (s: string) => (theme ? theme.fg(borderColor, s) : s)
+  const styledMeta = meta ? (theme ? theme.fg('dim', meta) : meta) : ''
+  return `${color('╭─')} ${title} ${color(rule)}${meta ? ` ${styledMeta} ${color('─╮')}` : color('╮')}`
+}
+
+export function buildBottomBorder(width: number, theme?: SimpleTheme, borderColor = 'dim'): string {
+  const boxW = Math.max(16, width)
+  const line = `╰${'─'.repeat(Math.max(1, boxW - 2))}╯`
+  return theme ? theme.fg(borderColor, line) : line
+}
+
+export function buildBoxRow(
+  content: string,
+  width: number,
+  theme?: SimpleTheme,
+  borderColor = 'dim'
+): string {
+  const boxW = Math.max(16, width)
+  const innerW = Math.max(8, boxW - 4)
+  const pad = Math.max(0, innerW - visibleWidth(content))
+  const bar = theme ? theme.fg(borderColor, '│') : '│'
+  return `${bar} ${content}${' '.repeat(pad)} ${bar}`
+}
+
+/** Render a sleek rounded card box with titled top border and optional footer line. */
+export function createPanelCard(
+  options: {
+    title: string
+    meta?: string
+    borderColor?: string
+    theme?: SimpleTheme
+    bg?: (line: string) => string
+    footer?: string
+  },
+  buildBody: (innerWidth: number) => string[]
+): RowsComponent {
+  const borderColor = options.borderColor ?? 'dim'
+  return {
+    render(width: number): string[] {
+      const boxW = Math.max(18, width - 2)
+      const innerW = Math.max(8, boxW - 4)
+      const rows: string[] = [
+        buildTopBorder(options.title, boxW, options.theme, borderColor, options.meta)
+      ]
+      for (const line of buildBody(innerW)) {
+        rows.push(buildBoxRow(line, boxW, options.theme, borderColor))
+      }
+      if (options.footer) {
+        const divider = options.theme
+          ? options.theme.fg('dim', '─'.repeat(Math.min(innerW, 36)))
+          : '─'.repeat(Math.min(innerW, 36))
+        rows.push(buildBoxRow(divider, boxW, options.theme, borderColor))
+        for (const f of wrapLine(options.footer, innerW)) {
+          rows.push(buildBoxRow(f, boxW, options.theme, borderColor))
+        }
+      }
+      rows.push(buildBottomBorder(boxW, options.theme, borderColor))
+      return rows.map((row) => {
+        const padded = padRow(` ${row}`, width)
+        return options.bg ? options.bg(padded) : padded
+      })
+    },
+    invalidate() {}
+  }
+}
+
+/** Render a compact modern accent-rail panel (`┃ ...`) ideal for live input preview / origin bars. */
+export function createAccentRail(
+  options: {
+    railChar?: string
+    railColor?: string
+    theme?: SimpleTheme
+    bg?: (line: string) => string
+  },
+  buildBody: (innerWidth: number) => string[]
+): RowsComponent {
+  const railChar = options.railChar ?? '┃'
+  const railColor = options.railColor ?? 'accent'
+  return {
+    render(width: number): string[] {
+      const innerW = Math.max(8, width - 4)
+      const rail = options.theme ? options.theme.fg(railColor, railChar) : railChar
+      return buildBody(innerW).map((line) => {
+        const row = ` ${rail} ${line}`
+        const padded = padRow(row, width)
+        return options.bg ? options.bg(padded) : padded
+      })
+    },
+    invalidate() {}
+  }
+}
+
 /** Format inline Markdown (`code`, **bold**, *italic*, [label](url)) into styled ANSI text. */
 export function formatInlineMarkdown(text: string, theme?: SimpleTheme): string {
-  // Split out inline code spans first so markers inside backticks are left literal.
   const parts = text.split(/(`[^`\n]+`)/g)
   return parts
     .map((part) => {
@@ -366,7 +468,7 @@ export function createRowsBox(
   }
 }
 
-/** Single-line text input with cursor editing, Enter submit, and Escape cancel. */
+/** Single-line text input with rounded box framing, cursor editing, Enter submit, and Escape cancel. */
 export class TextInputComponent implements RowsComponent {
   value = ''
   cursor = 0
@@ -378,11 +480,25 @@ export class TextInputComponent implements RowsComponent {
     this.cursor = next.length
   }
 
-  render(width: number): string[] {
+  render(width: number, theme?: SimpleTheme): string[] {
     const before = this.value.slice(0, this.cursor)
     const after = this.value.slice(this.cursor)
-    const display = ` > ${before}▌${after}`
-    return wrapLines([display], width)
+    const cursorChar = theme ? theme.fg('accent', '▌') : '▌'
+    const prompt = theme ? theme.fg('accent', '›') : '›'
+    const boxW = Math.max(18, width - 2)
+    const innerW = Math.max(8, boxW - 4)
+    const contentLines = wrapLine(`${prompt} ${before}${cursorChar}${after}`, innerW)
+    const top = theme
+      ? theme.fg('accent', `╭${'─'.repeat(Math.max(1, boxW - 2))}╮`)
+      : `╭${'─'.repeat(Math.max(1, boxW - 2))}╮`
+    const bottom = theme
+      ? theme.fg('accent', `╰${'─'.repeat(Math.max(1, boxW - 2))}╯`)
+      : `╰${'─'.repeat(Math.max(1, boxW - 2))}╯`
+    return [
+      ` ${top}`,
+      ...contentLines.map((l) => ` ${buildBoxRow(l, boxW, theme, 'accent')}`),
+      ` ${bottom}`
+    ]
   }
 
   invalidate(): void {}
@@ -430,7 +546,6 @@ export class TextInputComponent implements RowsComponent {
       this.cursor += csiPrintable.length
       return
     }
-    // Ignore other escape/control sequences; insert printable text (including pasted strings).
     if (data.startsWith('\x1b')) return
     const printable = [...data]
       .filter((ch) => {
@@ -465,13 +580,16 @@ export class SelectListComponent implements RowsComponent {
   }
 
   render(width: number): string[] {
-    if (this.items.length === 0) return [this.theme.fg('muted', ' (no items)')]
+    if (this.items.length === 0) return [this.theme.fg('muted', '  (no items)')]
     const start = Math.max(
       0,
       Math.min(this.selected - Math.floor(this.maxVisible / 2), this.items.length - this.maxVisible)
     )
     const end = Math.min(this.items.length, start + this.maxVisible)
     const rows: string[] = []
+    if (start > 0) {
+      rows.push(this.theme.fg('dim', `  ↑ ${start} more`))
+    }
     for (let i = start; i < end; i++) {
       const item = this.items[i]
       const active = i === this.selected
@@ -480,6 +598,11 @@ export class SelectListComponent implements RowsComponent {
       const desc = item.description ? `  ${this.theme.fg('muted', item.description)}` : ''
       rows.push(...wrapLines([`${prefix}${label}${desc}`], width))
     }
+    if (end < this.items.length) {
+      rows.push(this.theme.fg('dim', `  ↓ ${this.items.length - end} more`))
+    }
+    rows.push('')
+    rows.push(this.theme.fg('dim', '  ↑↓ 选择 · Enter 确认 · Esc 返回'))
     return rows
   }
 
@@ -509,7 +632,26 @@ export class SelectListComponent implements RowsComponent {
   }
 }
 
-/** Interactive settings menu supporting inline value cycling and nested submenus. */
+function formatSettingBadge(item: MenuSettingItem, active: boolean, theme: SimpleTheme): string {
+  const val = item.currentValue
+  if (val === 'off') {
+    return theme.fg('dim', `○ ${val}`)
+  }
+  if (val === 'on' || val === 'preview' || val === 'all' || val === 'final' || val === 'submit') {
+    return theme.fg('success', active ? theme.bold(`● ${val}`) : `● ${val}`)
+  }
+  if (item.id === 'api') {
+    if (val.startsWith('host')) return theme.fg('muted', val)
+    return theme.fg('accent', active ? theme.bold(`⚡ ${val}`) : `⚡ ${val}`)
+  }
+  if (item.submenu) {
+    const text = `${val} ▸`
+    return active ? theme.fg('accent', theme.bold(text)) : theme.fg('muted', text)
+  }
+  return active ? theme.fg('success', theme.bold(val)) : theme.fg('muted', val)
+}
+
+/** Interactive settings menu with rounded frame, section dividers, status dots, and callout footer. */
 export class SettingsMenuComponent implements RowsComponent {
   private selected = 0
   private activeSubmenu: RowsComponent | undefined
@@ -533,31 +675,50 @@ export class SettingsMenuComponent implements RowsComponent {
   render(width: number): string[] {
     if (this.activeSubmenu) return this.activeSubmenu.render(width)
 
-    const rows: string[] = [this.theme.fg('accent', this.theme.bold(' ✏ Language learning')), '']
+    const boxW = Math.max(24, width - 2)
+    const innerW = Math.max(12, boxW - 4)
     const labelCol = Math.max(...this.items.map((i) => i.label.length), 18) + 2
 
+    const title = this.theme.fg('accent', this.theme.bold('✏ pi-bigcat-language'))
+    const rows: string[] = [buildTopBorder(title, boxW, this.theme, 'dim', 'settings')]
+
+    let lastSection: string | undefined
     for (let i = 0; i < this.items.length; i++) {
       const item = this.items[i]
+      if (item.section && item.section !== lastSection) {
+        if (lastSection !== undefined) rows.push(buildBoxRow('', boxW, this.theme, 'dim'))
+        lastSection = item.section
+        const sectionRule = `── ${item.section} ${'─'.repeat(Math.max(2, Math.min(20, innerW - visibleWidth(item.section) - 5)))}`
+        rows.push(buildBoxRow(this.theme.fg('dim', sectionRule), boxW, this.theme, 'dim'))
+      }
+
       const active = i === this.selected
-      const prefix = active ? this.theme.fg('accent', ' ▸ ') : '   '
+      const prefix = active ? this.theme.fg('accent', '▸ ') : '  '
       const paddedLabel = item.label.padEnd(labelCol, ' ')
       const label = active ? this.theme.fg('accent', this.theme.bold(paddedLabel)) : paddedLabel
-      const val = active
-        ? this.theme.fg('success', item.currentValue)
-        : this.theme.fg('muted', item.currentValue)
-      rows.push(...wrapLines([`${prefix}${label}${val}`], width))
+      const badge = formatSettingBadge(item, active, this.theme)
+      for (const wrapped of wrapLine(`${prefix}${label}${badge}`, innerW)) {
+        rows.push(buildBoxRow(wrapped, boxW, this.theme, 'dim'))
+      }
     }
 
     const current = this.items[this.selected]
     if (current?.description) {
-      rows.push('')
-      rows.push(...wrapLines([this.theme.fg('muted', current.description)], width, ' '))
+      rows.push(buildBoxRow('', boxW, this.theme, 'dim'))
+      const bar = this.theme.fg('accent', '│ ')
+      for (const wrapped of wrapLine(this.theme.fg('muted', current.description), innerW - 2)) {
+        rows.push(buildBoxRow(`${bar}${wrapped}`, boxW, this.theme, 'dim'))
+      }
     }
-    rows.push('')
-    rows.push(
-      ...wrapLines([this.theme.fg('dim', ' ↑↓ navigate · enter/space change · esc close')], width)
-    )
-    return rows
+
+    rows.push(buildBoxRow('', boxW, this.theme, 'dim'))
+    const hint = this.theme.fg('dim', '↑↓ 移动 · Enter/Space 切换 · ←→ 调节 · Esc/q 关闭')
+    for (const wrapped of wrapLine(hint, innerW)) {
+      rows.push(buildBoxRow(wrapped, boxW, this.theme, 'dim'))
+    }
+    rows.push(buildBottomBorder(boxW, this.theme, 'dim'))
+
+    return rows.map((row) => ` ${row}`)
   }
 
   invalidate(): void {
