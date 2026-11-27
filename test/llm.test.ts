@@ -13,7 +13,7 @@ import {
   ModelRuntime,
   SessionManager
 } from '@earendil-works/pi-coding-agent'
-import { runLlm } from '../src/llm.ts'
+import { fetchEndpointModels, runEndpointLlm, runLlm, testEndpointConnection } from '../src/llm.ts'
 
 it('preserves the session prompt, tools, and cache options in contextual completions', async () => {
   const runtime = await ModelRuntime.create({
@@ -148,3 +148,120 @@ it.each(['error', 'aborted'] as const)(
     ).resolves.toBeUndefined()
   }
 )
+
+it('calls standalone OpenAI-compatible endpoints, resolves $ENV_VAR, and strips <think> tags', async () => {
+  let capturedUrl = ''
+  let capturedHeaders: Record<string, string> = {}
+  let capturedBody: Record<string, unknown> = {}
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = String(input)
+    capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: '<think>reasoning</think>\n翻译后的结果' } }]
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  }) as typeof fetch
+
+  const result = await runEndpointLlm(
+    {
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      apiKey: '$DEEPSEEK_API_KEY',
+      stripThinking: true
+    },
+    'Translate this.',
+    undefined,
+    { fetchImpl: mockFetch, env: { DEEPSEEK_API_KEY: 'sk-test-123' } }
+  )
+
+  expect(result).toBe('翻译后的结果')
+  expect(capturedUrl).toBe('https://api.deepseek.com/v1/chat/completions')
+  expect(capturedHeaders.Authorization).toBe('Bearer sk-test-123')
+  expect(capturedBody).toMatchObject({
+    model: 'deepseek-chat',
+    stream: false,
+    messages: [{ role: 'user', content: 'Translate this.' }]
+  })
+})
+
+it('omits Authorization header for local LM Studio endpoints without an apiKey', async () => {
+  let capturedHeaders: Record<string, string> = {}
+  const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), {
+      status: 200
+    })
+  }) as typeof fetch
+
+  const testRes = await testEndpointConnection(
+    { baseUrl: 'http://127.0.0.1:1234/v1', model: 'qwen2.5-7b-instruct' },
+    { fetchImpl: mockFetch, env: {} }
+  )
+
+  expect(testRes.ok).toBe(true)
+  expect(capturedHeaders.Authorization).toBeUndefined()
+})
+
+it('reports a clear error when a referenced env var is missing', async () => {
+  const testRes = await testEndpointConnection(
+    {
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      apiKey: '$MISSING_DS_KEY'
+    },
+    { env: {} }
+  )
+  expect(testRes).toEqual({ ok: false, error: 'Missing environment variable MISSING_DS_KEY' })
+})
+
+it('discovers model IDs from GET /v1/models (LM Studio / Ollama)', async () => {
+  let requestedUrl = ''
+  const mockFetch = (async (input: string | URL | Request) => {
+    requestedUrl = String(input)
+    return new Response(JSON.stringify({ data: [{ id: 'qwen3-8b' }, { id: 'gemma-3-4b' }] }), {
+      status: 200
+    })
+  }) as typeof fetch
+
+  const models = await fetchEndpointModels('http://127.0.0.1:1234/v1', undefined, undefined, {
+    fetchImpl: mockFetch,
+    env: {}
+  })
+
+  expect(requestedUrl).toBe('http://127.0.0.1:1234/v1/models')
+  expect(models).toEqual(['gemma-3-4b', 'qwen3-8b'])
+})
+
+it('applies official Hy-MT3 decoding params and translation ping for hy-mt3-1.8b', async () => {
+  let capturedBody: Record<string, unknown> = {}
+  const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    return new Response(JSON.stringify({ choices: [{ message: { content: '就绪。' } }] }), {
+      status: 200
+    })
+  }) as typeof fetch
+
+  const res = await testEndpointConnection(
+    {
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      model: 'hy-mt3-1.8b',
+      extraBody: { temperature: 0.5 }
+    },
+    { fetchImpl: mockFetch, env: {} }
+  )
+
+  expect(res.ok).toBe(true)
+  expect(capturedBody).toMatchObject({
+    model: 'hy-mt3-1.8b',
+    temperature: 0.5,
+    top_p: 0.6,
+    top_k: 20,
+    repetition_penalty: 1.05
+  })
+  const messages = capturedBody.messages as Array<{ content: string }>
+  expect(messages[0].content).toContain('将以下文本翻译为中文')
+})

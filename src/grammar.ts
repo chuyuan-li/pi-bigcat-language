@@ -10,13 +10,13 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
-import { Container, Text } from '@earendil-works/pi-tui'
 import { loadConfig } from './config.ts'
 import type { Config, GrammarItem, ReviewResult } from './core.ts'
 import { buildReviewPrompt, parseReviewResult, shouldSkipCheck } from './core.ts'
 import { addCards, loadCards, saveCards } from './flashcards.ts'
 import type { ForkContext } from './llm.ts'
-import { resolveModel, runLlm } from './llm.ts'
+import { resolveLlmTarget, runTargetLlm } from './llm.ts'
+import { createRowsBox, wrapLines } from './tui.ts'
 import { showTutorWidget } from './tutor.ts'
 
 const WIDGET_KEY = 'language-learn'
@@ -31,18 +31,20 @@ function showCheckWidget(
   items: GrammarItem[],
   rephrase: string | undefined
 ): void {
-  ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) => {
-    const container = new Container()
-    container.addChild(new Text(theme.fg('accent', theme.bold('✏ Writing check')), 1, 0))
-    for (const item of items) {
-      const line = `${theme.fg('error', `"${item.wrong}"`)} → ${theme.fg('success', `"${item.right}"`)}  ${theme.fg('dim', item.reason)}`
-      container.addChild(new Text(line, 1, 0))
-    }
-    if (rephrase) {
-      container.addChild(new Text(`${theme.fg('dim', '◇')} ${theme.fg('muted', rephrase)}`, 1, 0))
-    }
-    return container
-  })
+  ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) =>
+    createRowsBox((width) => {
+      const lines: string[] = [theme.fg('accent', theme.bold('✏ Writing check'))]
+      for (const item of items) {
+        lines.push(
+          `${theme.fg('error', `"${item.wrong}"`)} → ${theme.fg('success', `"${item.right}"`)}  ${theme.fg('dim', item.reason)}`
+        )
+      }
+      if (rephrase) {
+        lines.push(`${theme.fg('dim', '◇')} ${theme.fg('muted', rephrase)}`)
+      }
+      return wrapLines(lines, width)
+    })
+  )
 }
 
 /** Wire up the review. Returns `disable` for the settings toggle to call. */
@@ -59,11 +61,17 @@ export function registerReview(
     signal: AbortSignal
   ) => {
     try {
-      const model = resolveModel(ctx, cfg)
-      if (!model) return
+      const target = resolveLlmTarget(ctx, cfg)
+      if (!target) return
 
       const attempt = async (fork?: ForkContext): Promise<ReviewResult | undefined> => {
-        const raw = await runLlm(ctx, model, buildReviewPrompt(text, cfg, !!fork), signal, fork)
+        const raw = await runTargetLlm(
+          ctx,
+          target,
+          buildReviewPrompt(text, cfg, !!fork),
+          signal,
+          fork
+        )
         if (raw === undefined) return undefined
         const parsed = parseReviewResult(raw)
         // A forked reply that isn't the review JSON (the replayed agent
@@ -77,8 +85,10 @@ export function registerReview(
       // Context mode must be strictly additive: a fork replay can fail in
       // ways a plain request can't (the model answers with a tool call or
       // as the agent in prose, the provider rejects the replayed prefix),
-      // so on failure retry context-free.
-      const fork = cfg.check === 'context' ? deps.makeFork(ctx) : undefined
+      // so on failure retry context-free. Standalone endpoints never replay
+      // the host session prefix.
+      const fork =
+        target.kind === 'host' && cfg.check === 'context' ? deps.makeFork(ctx) : undefined
       let result: ReviewResult | undefined
       try {
         result = await attempt(fork)
@@ -128,7 +138,7 @@ export function registerReview(
     if (!ctx.hasUI || ctx.mode !== 'tui') return
 
     const cfg = loadConfig()
-    if (cfg.check === 'off') return
+    if (cfg.check === 'off' || cfg.inputTranslate) return
 
     const text = event.text.trim()
     if (shouldSkipCheck(text)) return

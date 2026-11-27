@@ -9,45 +9,40 @@
  */
 
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
-import { Container, Text } from '@earendil-works/pi-tui'
 import type { TutorResult } from './core.ts'
+import { createRowsBox, wrapLines } from './tui.ts'
 
 const WIDGET_KEY = 'language-learn'
 
 export function showTutorWidget(ctx: ExtensionContext, tutor: TutorResult): void {
-  ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) => {
-    const container = new Container()
-    container.addChild(new Text(theme.fg('accent', theme.bold('✏ Writing tutor')), 1, 0))
+  ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) =>
+    createRowsBox((width) => {
+      const lines: string[] = [theme.fg('accent', theme.bold('✏ Writing tutor'))]
 
-    // Whole-sentence expression — the natural way to say the whole thought.
-    if (tutor.sentence) {
-      container.addChild(
-        new Text(`${theme.fg('dim', '◇')} ${theme.fg('success', tutor.sentence)}`, 1, 0)
-      )
-    }
-
-    // Key vocabulary — each word with a short note in the native language.
-    if (tutor.words.length > 0) {
-      container.addChild(new Text(theme.fg('muted', 'Words'), 1, 0))
-      for (const w of tutor.words) {
-        container.addChild(
-          new Text(`${theme.fg('accent', w.word)}  ${theme.fg('dim', w.note)}`, 1, 0)
-        )
+      // Whole-sentence expression — the natural way to say the whole thought.
+      if (tutor.sentence) {
+        lines.push(`${theme.fg('dim', '◇')} ${theme.fg('success', tutor.sentence)}`)
       }
-    }
 
-    // Grammar — the structures carrying the sentence, each explained.
-    if (tutor.grammar.length > 0) {
-      container.addChild(new Text(theme.fg('muted', 'Grammar'), 1, 0))
-      for (const g of tutor.grammar) {
-        container.addChild(
-          new Text(`${theme.fg('accent', g.structure)}  ${theme.fg('dim', g.note)}`, 1, 0)
-        )
+      // Key vocabulary — each word with a short note in the native language.
+      if (tutor.words.length > 0) {
+        lines.push(theme.fg('muted', 'Words'))
+        for (const w of tutor.words) {
+          lines.push(`${theme.fg('accent', w.word)}  ${theme.fg('dim', w.note)}`)
+        }
       }
-    }
 
-    return container
-  })
+      // Grammar — the structures carrying the sentence, each explained.
+      if (tutor.grammar.length > 0) {
+        lines.push(theme.fg('muted', 'Grammar'))
+        for (const g of tutor.grammar) {
+          lines.push(`${theme.fg('accent', g.structure)}  ${theme.fg('dim', g.note)}`)
+        }
+      }
+
+      return wrapLines(lines, width)
+    })
+  )
 }
 
 /** Hide the tutor widget (shared widget key with the check). */

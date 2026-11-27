@@ -179,3 +179,110 @@ it('replays the session prompt and request prefix when translating with context'
     ['system', 'user', 'user']
   ])
 })
+
+it('translates both thinking and reply in one card when thinking translation is enabled', async () => {
+  await session.prompt('/lang check off')
+  await session.prompt('/lang thinking final')
+  notifications.length = 0
+
+  session.sessionManager.appendMessage({
+    ...fauxAssistantMessage('The patch fixes the race condition.'),
+    content: [
+      { type: 'thinking', thinking: 'I should check whether the lock is released on error.' },
+      { type: 'text', text: 'The patch fixes the race condition.' }
+    ]
+  })
+  faux.setResponses([
+    fauxAssistantMessage('我应该检查出错时锁是否被释放。'),
+    fauxAssistantMessage('{"t":["这个补丁修复了竞态条件。"]}')
+  ])
+
+  await session.prompt('/translate')
+
+  const card = session.sessionManager
+    .getBranch()
+    .find((entry) => entry.type === 'custom' && entry.customType === 'lang-translation')
+  expect(card?.type).toBe('custom')
+  if (card?.type !== 'custom') throw new Error('Missing translation card')
+  const component = session.extensionRunner.getEntryRenderer(card.customType)?.(
+    card,
+    { expanded: false },
+    session.extensionRunner.getUIContext().theme
+  )
+  const rendered = component?.render(80).join('\n') ?? ''
+  expect(rendered).toContain('思考译文')
+  expect(rendered).toContain('我应该检查出错时锁是否被释放。')
+  expect(rendered).toContain('The patch fixes the race condition.')
+  expect(rendered).toContain('这个补丁修复了竞态条件。')
+})
+
+it('supports translated-only reply style and /translate thinking when thinking auto is off', async () => {
+  await session.prompt('/lang check off')
+  await session.prompt('/lang style translated')
+  notifications.length = 0
+
+  session.sessionManager.appendMessage({
+    ...fauxAssistantMessage('Done updating the parser.'),
+    content: [
+      { type: 'thinking', thinking: 'Verify every edge case in the parser before replying.' },
+      { type: 'text', text: 'Done updating the parser.' }
+    ]
+  })
+  faux.setResponses([
+    fauxAssistantMessage('已完成解析器更新。'),
+    fauxAssistantMessage('回复前先核对解析器的每个边界情况。')
+  ])
+
+  await session.prompt('/translate')
+  await session.prompt('/translate thinking')
+
+  const cards = session.sessionManager
+    .getBranch()
+    .filter((entry) => entry.type === 'custom' && entry.customType === 'lang-translation')
+  expect(cards).toHaveLength(2)
+  expect(cards[0]).toMatchObject({ data: { text: '已完成解析器更新。' } })
+  expect(
+    (cards[0] as { data?: { segments?: unknown; thinking?: unknown } }).data?.segments
+  ).toBeUndefined()
+  expect((cards[0] as { data?: { thinking?: unknown } }).data?.thinking).toBeUndefined()
+  expect(cards[1]).toMatchObject({ data: { thinking: '回复前先核对解析器的每个边界情况。' } })
+})
+
+it('configures and switches standalone API endpoints via /lang api commands', async () => {
+  await session.prompt('/lang api set lmstudio http://127.0.0.1:1234/v1 qwen2.5-7b-instruct')
+  expect(notifications.at(-1)).toContain('api=lmstudio (qwen2.5-7b-instruct)')
+
+  await session.prompt('/lang api host')
+  expect(notifications.at(-1)).toContain('api=host (omp/pi)')
+
+  await session.prompt('/lang api lmstudio')
+  expect(notifications.at(-1)).toContain('api=lmstudio (qwen2.5-7b-instruct)')
+})
+
+it('translates native-language user input into learning language when /lang input on', async () => {
+  await session.prompt('/lang check off')
+  await session.prompt('/lang input on')
+  notifications.length = 0
+
+  let seenUserPrompt = ''
+  faux.setResponses([
+    fauxAssistantMessage('How do I install and use it?'),
+    (context) => {
+      const lastUser = [...context.messages].reverse().find((m) => m.role === 'user')
+      seenUserPrompt =
+        typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content
+                .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+                .map((c) => c.text)
+                .join('')
+            : ''
+      return fauxAssistantMessage('Run omp plugin install.')
+    }
+  ])
+
+  await session.prompt('怎么安装使用', { source: 'interactive' })
+
+  expect(seenUserPrompt).toBe('How do I install and use it?')
+})

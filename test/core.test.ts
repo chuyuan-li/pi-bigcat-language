@@ -1,19 +1,44 @@
 import { describe, expect, it } from 'vitest'
 import {
   assistantMessageText,
+  assistantThinkingText,
   finalAssistantReplyText,
+  isAlreadyInNativeLanguage,
+  isFinalAssistantMessage,
+  meetsAutoTranslateLength,
   shouldSkipCheck,
+  shouldTranslateUserInput,
   parseReviewResult,
   buildReviewPrompt,
   segmentMarkdown,
   cardMarkdown,
+  buildHyMt3InputTranslatePrompt,
+  buildHyMt3SegmentPrompt,
+  buildHyMt3ThinkingTranslatePrompt,
+  buildHyMt3WholeTranslatePrompt,
+  buildInputTranslatePrompt,
   buildSegmentPrompt,
+  buildThinkingTranslatePrompt,
   buildWholeTranslatePrompt,
   CHECK_CONTEXT_PREFACE,
   CONTEXT_PREFACE,
+  envVarRefName,
+  extractOpenAiCompletionText,
+  extractOpenAiModelIds,
+  getActiveEndpoint,
+  hyMt3InferenceParams,
+  isHyMt3Model,
+  normalizeChatCompletionsUrl,
+  normalizeModelsUrl,
   normalizeStoredConfig,
+  parseHyMt3SegmentOutput,
+  pickHyMt3Delimiter,
+  resolveEndpointApiKey,
+  resolveHyMt3TargetLanguage,
   resolveModelReference,
-  resolveStoredModelReference
+  resolveStoredModelReference,
+  stripThinkTags,
+  thinkingTranslationLabel
 } from '../language-learn.ts'
 import {
   getProviderStream,
@@ -24,6 +49,16 @@ import {
 } from '../src/llm.ts'
 import type { ProviderRegistry, RegisteredProviderConfigRegistry } from '../src/llm.ts'
 import { warnOnCacheMismatch } from '../src/settings.ts'
+import {
+  formatInlineMarkdown,
+  isBackspaceKey,
+  isEnterKey,
+  isEscapeKey,
+  renderMarkdownLines,
+  SettingsMenuComponent,
+  TextInputComponent,
+  wrapLine
+} from '../src/tui.ts'
 import { isOmpRuntime } from '../src/core.ts'
 
 describe('shouldSkipCheck', () => {
@@ -840,5 +875,359 @@ describe('isOmpRuntime', () => {
   })
   it('does not mistake a runtime with neither API for omp', () => {
     expect(isOmpRuntime({})).toBe(false)
+  })
+})
+
+describe('assistantThinkingText & thinking translation helpers', () => {
+  it('extracts and joins thinking blocks while ignoring text and toolCall blocks', () => {
+    const message = {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: '  First thought. ' },
+        { type: 'text', text: 'Visible reply.' },
+        { type: 'thinking', thinking: 'Second thought.' },
+        { type: 'toolCall', id: '1', name: 'read', arguments: {} }
+      ]
+    }
+    expect(assistantThinkingText(message)).toBe('First thought.\n\nSecond thought.')
+    expect(isFinalAssistantMessage(message)).toBe(false)
+  })
+
+  it('returns undefined when thinking is absent or blank', () => {
+    expect(
+      assistantThinkingText({ role: 'assistant', content: [{ type: 'thinking', thinking: '  ' }] })
+    ).toBeUndefined()
+    expect(
+      assistantThinkingText({ role: 'user', content: [{ type: 'thinking', thinking: 'hi' }] })
+    ).toBeUndefined()
+  })
+
+  it('builds a pure thinking-translation prompt without grammar instructions', () => {
+    const prompt = buildThinkingTranslatePrompt('Check src/core.ts first.', { native: 'zh-CN' })
+    expect(prompt).toContain('zh-CN')
+    expect(prompt).toContain('Do NOT add grammar explanations')
+    expect(prompt).toContain('<<<\nCheck src/core.ts first.\n>>>')
+    expect(thinkingTranslationLabel('zh-CN')).toBe('思考译文')
+    expect(thinkingTranslationLabel('en')).toBe('Thinking')
+  })
+
+  it('meetsAutoTranslateLength handles both Latin words and CJK characters', () => {
+    expect(meetsAutoTranslateLength('one two three', 5)).toBe(false)
+    expect(meetsAutoTranslateLength('one two three four five', 5)).toBe(true)
+    expect(meetsAutoTranslateLength('这是一个用于测试长度的中文思考片段', 8)).toBe(true)
+  })
+
+  it('isAlreadyInNativeLanguage skips redundant auto-translation of native-language replies', () => {
+    expect(
+      isAlreadyInNativeLanguage(
+        '这是一个 Pi / omp 编程助手的外语学习扩展，核心定位是一边写代码一边学外语。',
+        'zh-CN'
+      )
+    ).toBe(true)
+    expect(
+      isAlreadyInNativeLanguage(
+        'Kimi has enough. Kimi will respond in Chinese, describing it as a local pi extension.',
+        'zh-CN'
+      )
+    ).toBe(false)
+    expect(
+      isAlreadyInNativeLanguage('これは日本語の応答です。コードブロックはそのまま残ります。', 'ja')
+    ).toBe(true)
+  })
+
+  it('shouldTranslateUserInput detects native prompts including short CJK and path-prefixed prompts, and skips commands/English', () => {
+    const cfg = { native: 'zh-CN', learning: 'en' }
+    expect(shouldTranslateUserInput('怎么安装使用', cfg)).toBe(true)
+    expect(shouldTranslateUserInput('继续', cfg)).toBe(true)
+    expect(shouldTranslateUserInput('帮我看看 @src/core.ts 里的 bug', cfg)).toBe(true)
+    expect(
+      shouldTranslateUserInput('/Users/chuyuan/pi-bigcat-language 这个项目是干嘛的', cfg)
+    ).toBe(true)
+    expect(shouldTranslateUserInput('Please refactor src/core.ts', cfg)).toBe(false)
+    expect(shouldTranslateUserInput('/lang input off', cfg)).toBe(false)
+    expect(shouldTranslateUserInput('/reload', cfg)).toBe(false)
+    expect(shouldTranslateUserInput('!git status', cfg)).toBe(false)
+  })
+
+  it('builds input translation prompts for both general LLMs and Hy-MT3', () => {
+    const general = buildInputTranslatePrompt('帮我修复 @src/core.ts', { learning: 'en' })
+    expect(general).toContain('Keep @file references')
+    expect(general).toContain('<<<\n帮我修复 @src/core.ts\n>>>')
+
+    const hymt3 = buildHyMt3InputTranslatePrompt('帮我修复 @src/core.ts', {
+      native: 'zh-CN',
+      learning: 'en'
+    })
+    expect(hymt3).toContain('将以下文本翻译为英语')
+    expect(hymt3).toContain('@文件路径')
+    expect(hymt3).not.toContain('<<<')
+  })
+})
+
+describe('normalizeStoredConfig (thinking, style, endpoints)', () => {
+  it('defaults thinking to off, style to bilingual, and no activeEndpoint', () => {
+    const cfg = normalizeStoredConfig({})
+    expect(cfg.thinking).toBe('off')
+    expect(cfg.style).toBe('bilingual')
+    expect(cfg.activeEndpoint).toBeUndefined()
+    expect(cfg.endpoints).toBeUndefined()
+  })
+
+  it('preserves valid thinking/style and sanitizes endpoints', () => {
+    const cfg = normalizeStoredConfig({
+      thinking: 'all',
+      style: 'translated',
+      activeEndpoint: 'lmstudio',
+      endpoints: {
+        lmstudio: {
+          baseUrl: ' http://127.0.0.1:1234/v1 ',
+          model: ' qwen2.5-7b-instruct ',
+          apiKey: '',
+          stripThinking: true
+        },
+        broken: { baseUrl: 'http://localhost:1234/v1', model: '' },
+        host: { baseUrl: 'http://localhost:1234/v1', model: 'ignored' }
+      }
+    })
+    expect(cfg.thinking).toBe('all')
+    expect(cfg.style).toBe('translated')
+    expect(cfg.activeEndpoint).toBe('lmstudio')
+    expect(Object.keys(cfg.endpoints ?? {})).toEqual(['lmstudio'])
+    expect(getActiveEndpoint(cfg)).toEqual({
+      name: 'lmstudio',
+      endpoint: {
+        baseUrl: 'http://127.0.0.1:1234/v1',
+        model: 'qwen2.5-7b-instruct',
+        stripThinking: true
+      }
+    })
+  })
+
+  it('drops activeEndpoint when it references a missing endpoint', () => {
+    const cfg = normalizeStoredConfig({ activeEndpoint: 'missing' })
+    expect(cfg.activeEndpoint).toBeUndefined()
+    expect(getActiveEndpoint(cfg)).toBeUndefined()
+  })
+})
+
+describe('OpenAI-compatible endpoint helpers', () => {
+  it('normalizes chat/completions and models URLs across common shapes', () => {
+    expect(normalizeChatCompletionsUrl('https://api.deepseek.com')).toBe(
+      'https://api.deepseek.com/v1/chat/completions'
+    )
+    expect(normalizeChatCompletionsUrl('https://api.deepseek.com/v1/')).toBe(
+      'https://api.deepseek.com/v1/chat/completions'
+    )
+    expect(normalizeChatCompletionsUrl('http://127.0.0.1:1234/v1/chat/completions')).toBe(
+      'http://127.0.0.1:1234/v1/chat/completions'
+    )
+    expect(normalizeChatCompletionsUrl('https://open.bigmodel.cn/api/paas/v4')).toBe(
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+    )
+
+    expect(normalizeModelsUrl('http://127.0.0.1:1234')).toBe('http://127.0.0.1:1234/v1/models')
+    expect(normalizeModelsUrl('http://127.0.0.1:1234/v1/')).toBe('http://127.0.0.1:1234/v1/models')
+    expect(normalizeModelsUrl('http://127.0.0.1:1234/v1/chat/completions')).toBe(
+      'http://127.0.0.1:1234/v1/models'
+    )
+  })
+
+  it('resolves literal keys, $VAR / ${VAR} env refs, and empty local keys', () => {
+    expect(envVarRefName('$DEEPSEEK_API_KEY')).toBe('DEEPSEEK_API_KEY')
+    expect(envVarRefName('${DEEPSEEK_API_KEY}')).toBe('DEEPSEEK_API_KEY')
+    expect(envVarRefName('sk-literal')).toBeUndefined()
+
+    expect(resolveEndpointApiKey('', {})).toEqual({})
+    expect(resolveEndpointApiKey('sk-123', {})).toEqual({ apiKey: 'sk-123' })
+    expect(resolveEndpointApiKey('$DEEPSEEK_API_KEY', { DEEPSEEK_API_KEY: 'sk-ds' })).toEqual({
+      apiKey: 'sk-ds'
+    })
+    expect(resolveEndpointApiKey('${DEEPSEEK_API_KEY}', {})).toEqual({
+      missingEnv: 'DEEPSEEK_API_KEY'
+    })
+  })
+
+  it('strips <think> tags and parses completion/model payloads', () => {
+    expect(stripThinkTags('<think>internal plan</think>\n你好世界')).toBe('你好世界')
+    expect(
+      extractOpenAiCompletionText({
+        choices: [{ message: { content: '<think>hmm</think>翻译结果' } }]
+      })
+    ).toBe('翻译结果')
+    expect(
+      extractOpenAiCompletionText(
+        {
+          choices: [{ message: { content: '<think>keep</think>翻译结果' } }]
+        },
+        false
+      )
+    ).toBe('<think>keep</think>翻译结果')
+    expect(
+      extractOpenAiModelIds({
+        data: [{ id: 'qwen2.5-7b-instruct' }, { id: 'deepseek-chat' }]
+      })
+    ).toEqual(['deepseek-chat', 'qwen2.5-7b-instruct'])
+  })
+
+  it('silences host cache-mismatch warnings while a standalone endpoint is active', () => {
+    const notes: string[] = []
+    warnOnCacheMismatch(
+      {
+        model: { provider: 'openai', id: 'gpt-4o-mini' },
+        modelRegistry: { getAvailable: () => [], getAll: () => [] },
+        ui: { notify: (msg: string) => notes.push(msg) }
+      } as never,
+      normalizeStoredConfig({
+        context: true,
+        model: 'zai/glm-5',
+        activeEndpoint: 'deepseek',
+        endpoints: {
+          deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' }
+        }
+      })
+    )
+    expect(notes).toEqual([])
+  })
+})
+
+describe('Hy-MT3 specialized translation routing', () => {
+  it('matches Hy-MT3 series model IDs and excludes Hy-MT2 / other models', () => {
+    expect(isHyMt3Model('hy-mt3-1.8b')).toBe(true)
+    expect(isHyMt3Model('tencent/Hy-MT3-1.8B-FP8')).toBe(true)
+    expect(isHyMt3Model('Hy-MT3-7B-GGUF')).toBe(true)
+    expect(isHyMt3Model('Hy-MT3-30B-A3B')).toBe(true)
+    expect(isHyMt3Model('hy_mt3_1.8b')).toBe(true)
+
+    expect(isHyMt3Model('hy-mt2-7b')).toBe(false)
+    expect(isHyMt3Model('qwen3-4b-mlx')).toBe(false)
+    expect(isHyMt3Model('deepseek-chat')).toBe(false)
+    expect(isHyMt3Model(undefined)).toBe(false)
+  })
+
+  it('returns official recommended decoding parameters for 1.8B/7B vs 30B-A3B', () => {
+    expect(hyMt3InferenceParams('hy-mt3-1.8b')).toEqual({
+      temperature: 0.7,
+      top_p: 0.6,
+      top_k: 20,
+      repetition_penalty: 1.05
+    })
+    expect(hyMt3InferenceParams('Hy-MT3-30B-A3B')).toEqual({
+      temperature: 0.7,
+      top_p: 1.0,
+      top_k: -1,
+      repetition_penalty: 1.0
+    })
+  })
+
+  it('uses full language names with Chinese prompt for zh targets and English prompt otherwise', () => {
+    expect(resolveHyMt3TargetLanguage('zh-CN')).toEqual({ promptLang: 'zh', targetName: '中文' })
+    expect(resolveHyMt3TargetLanguage('zh-TW')).toEqual({
+      promptLang: 'zh',
+      targetName: '繁体中文'
+    })
+    expect(resolveHyMt3TargetLanguage('ja')).toEqual({ promptLang: 'en', targetName: 'Japanese' })
+    expect(resolveHyMt3TargetLanguage('en')).toEqual({ promptLang: 'en', targetName: 'English' })
+  })
+
+  it('builds official Delimiters segment prompt and picks collision-free delimiter', () => {
+    expect(pickHyMt3Delimiter(['a', 'b'])).toBe('|||')
+    expect(pickHyMt3Delimiter(['a ||| b', 'c'])).toBe('<<<SEP>>>')
+
+    const single = buildHyMt3SegmentPrompt(['Hello world.'], { native: 'zh-CN' })
+    expect(single.delimiter).toBeUndefined()
+    expect(single.prompt).toContain('将以下文本翻译为中文')
+    expect(parseHyMt3SegmentOutput('你好世界。', 1, single.delimiter)).toEqual(['你好世界。'])
+
+    const multi = buildHyMt3SegmentPrompt(['First line.', 'Second line.'], { native: 'zh-CN' })
+    expect(multi.delimiter).toBe('|||')
+    expect(multi.prompt).toContain('保留等量的分隔符')
+    expect(multi.prompt).toContain('First line.\n|||\nSecond line.')
+    expect(parseHyMt3SegmentOutput('第一行。\n|||\n第二行。', 2, multi.delimiter)).toEqual([
+      '第一行。',
+      '第二行。'
+    ])
+    expect(parseHyMt3SegmentOutput('only one', 2, multi.delimiter)).toBeUndefined()
+  })
+
+  it('builds official Hy-MT3 whole-reply and thinking prompts without <<< >>> wrappers', () => {
+    const reply = buildHyMt3WholeTranslatePrompt('Check `src/core.ts`.', { native: 'zh-CN' })
+    expect(reply).toContain('将以下文本翻译为中文')
+    expect(reply).not.toContain('<<<')
+
+    const thinking = buildHyMt3ThinkingTranslatePrompt('Inspect `turn_end`.', { native: 'ja' })
+    expect(thinking).toContain('Translate the following text into Japanese.')
+    expect(thinking).not.toContain('<<<')
+  })
+})
+
+describe('TUI Kitty CSI-u & legacy key handling', () => {
+  const plainTheme = {
+    fg: (_c: string, t: string) => t,
+    bold: (t: string) => t
+  }
+
+  it('recognizes both legacy and Kitty CSI-u Escape, Enter, and Backspace sequences', () => {
+    expect(isEscapeKey('\x1b')).toBe(true)
+    expect(isEscapeKey('\x1b[27u')).toBe(true)
+    expect(isEscapeKey('\x1b[27;1u')).toBe(true)
+    expect(isEscapeKey('\x03')).toBe(true)
+    expect(isEscapeKey('\x1b[99;5u')).toBe(true)
+
+    expect(isEnterKey('\r')).toBe(true)
+    expect(isEnterKey('\x1b[13u')).toBe(true)
+    expect(isBackspaceKey('\x7f')).toBe(true)
+    expect(isBackspaceKey('\x1b[127u')).toBe(true)
+  })
+
+  it('closes SettingsMenuComponent on Kitty CSI-u Esc and cycles values on Kitty CSI-u Enter', () => {
+    let closed = false
+    let changed: [string, string] | undefined
+    const menu = new SettingsMenuComponent(
+      [{ id: 'auto', label: 'Auto', currentValue: 'off', values: ['on', 'off'] }],
+      plainTheme,
+      (id, val) => {
+        changed = [id, val]
+      },
+      () => {
+        closed = true
+      }
+    )
+
+    menu.handleInput('\x1b[13u')
+    expect(changed).toEqual(['auto', 'on'])
+
+    menu.handleInput('\x1b[27u')
+    expect(closed).toBe(true)
+  })
+
+  it('handles Kitty CSI-u backspace and escape in TextInputComponent', () => {
+    let escaped = false
+    const input = new TextInputComponent()
+    input.onEscape = () => {
+      escaped = true
+    }
+    input.handleInput('abc')
+    input.handleInput('\x1b[127u')
+    expect(input.value).toBe('ab')
+    input.handleInput('\x1b[27u')
+    expect(escaped).toBe(true)
+  })
+
+  it('wraps English at word boundaries and renders inline Markdown cleanly', () => {
+    const wrapped = wrapLine('It is a TypeScript package derived from pi-language-tutor', 30)
+    expect(wrapped.every((line) => !line.endsWith('der'))).toBe(true)
+    expect(wrapped.join(' ')).toContain('derived')
+
+    const rendered = renderMarkdownLines(
+      '- **Writing checks:** Uses `src/core.ts` and [README.md](/Users/a/README.md)',
+      80,
+      plainTheme
+    ).join('\n')
+    expect(rendered).toContain('• Writing checks:')
+    expect(rendered).toContain('src/core.ts')
+    expect(rendered).toContain('README.md')
+    expect(rendered).not.toContain('**')
+    expect(rendered).not.toContain('(/Users/a/README.md)')
+    expect(formatInlineMarkdown('`a *b* c` and **bold**', plainTheme)).toBe('a *b* c and bold')
   })
 })

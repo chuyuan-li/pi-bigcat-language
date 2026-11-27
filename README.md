@@ -61,11 +61,26 @@ Prompt in your **native** language because the thought came faster that way. The
 
 Words taught by the Writing tutor are saved automatically. Run `/flashcards` to study them with an Anki-style flow; an FSRS scheduler decides when each card comes back.
 
-### 🌐 Bilingual cards
+### 🌐 Bilingual cards & Thinking translation
 
-After a reply, press `alt+t` (macOS: ⌥T) or run `/translate`. Each paragraph is followed by its translation — immersive-translate style, with short code blocks kept intact.
+After a reply, press `alt+t` (macOS: ⌥T) or run `/translate`. Each paragraph is followed by its translation — immersive-translate style, with short code blocks kept intact (or switch to translation-only mode via `/lang style translated`).
+
+Want to translate the model’s `thinking` blocks too (pure translation, no grammar notes)? Enable `/lang thinking final` (final reply only) or `/lang thinking all` (every turn, including intermediate tool-call turns in `omp` and `pi`), or run `/translate thinking` on demand.
 
 <img src="https://raw.githubusercontent.com/mackt/pi-language-tutor/main/docs/bilingual-card.png" width="720" alt="Bilingual card: each English paragraph followed by its Chinese translation" />
+
+### ⚡ Standalone OpenAI-compatible APIs (DeepSeek, LM Studio, Ollama…)
+
+By default the extension reuses your host `omp`/`pi` model. To route translations and reviews to a dedicated cheap or local API without touching your host model list, open `/lang api` (built-in presets for DeepSeek, LM Studio with automatic `GET /v1/models` discovery, Ollama, or any OpenAI-compatible endpoint) or configure directly:
+
+```text
+/lang api set deepseek https://api.deepseek.com/v1 deepseek-chat $DEEPSEEK_API_KEY
+/lang api set lmstudio http://127.0.0.1:1234/v1 hy-mt3-1.8b
+/lang api test
+/lang api host
+```
+
+When a **Tencent Hy-MT3** series model (e.g. `hy-mt3-1.8b`, `Hy-MT3-7B`, `Hy-MT3-30B-A3B`) is selected, translation automatically routes to Hy-MT3’s official prompt templates (full language names, delimiter-based multi-paragraph alignment instead of fragile JSON, and official recommended decoding parameters). All other models use the default prompts.
 
 ## Try this first
 
@@ -110,19 +125,26 @@ That’s enough to start.
 
 Type `/lang` for the interactive menu, or set options directly:
 
-| Command                                | What it does                                                                              |
-| -------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `/translate` or `alt+t`                | Translate the last assistant response                                                     |
-| `/flashcards`                          | Review flashcards captured from the Writing tutor                                         |
-| `/lang`                                | Interactive settings menu                                                                 |
-| `/lang check off` \| `on` \| `context` | Writing check & tutor mode (`context` sees the conversation; `/lang on`/`off` still work) |
-| `/lang tutor on` \| `off`              | Keep / drop the writing tutor alone                                                       |
-| `/lang auto on` \| `off`               | Auto-translate every final response                                                       |
-| `/lang native <code>`                  | Native language — translations & explanations (`zh-CN`, `ja`, …)                          |
-| `/lang learning <code>`                | Language you’re practicing (`en`, `fr`, …)                                                |
-| `/lang model [model]`                  | Model for this extension                                                                  |
-| `/lang model default`                  | Follow the session model                                                                  |
-| `/lang context on` \| `off`            | Translations with full session context (off by default)                                   |
+| Command                                             | What it does                                                                              |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `/translate` or `alt+t`                             | Translate the last assistant response (and its thinking if enabled)                       |
+| `/translate thinking`                               | Translate the last assistant thinking block on demand                                     |
+| `/flashcards`                                       | Review flashcards captured from the Writing tutor                                         |
+| `/lang`                                             | Interactive settings menu                                                                 |
+| `/lang check off` \| `on` \| `context`              | Writing check & tutor mode (`context` sees the conversation; `/lang on`/`off` still work) |
+| `/lang tutor on` \| `off`                           | Keep / drop the writing tutor alone                                                       |
+| `/lang input on` \| `off`                           | Translate native-language prompts into your learning language before sending to the model |
+| `/lang auto on` \| `off`                            | Auto-translate every final response                                                       |
+| `/lang thinking off` \| `final` \| `all`            | Auto-translate thinking blocks (pure translation: off, final reply, or every turn)        |
+| `/lang style bilingual` \| `translated`             | Reply card style: bilingual paragraphs or translation only                                |
+| `/lang native <code>`                               | Native language — translations & explanations (`zh-CN`, `ja`, …)                          |
+| `/lang learning <code>`                             | Language you’re practicing (`en`, `fr`, …)                                                |
+| `/lang api`                                         | Interactive standalone API endpoint menu (DeepSeek, LM Studio, Ollama, custom, test)      |
+| `/lang api host` \| `<name>`                        | Switch between host `omp`/`pi` model and a saved standalone endpoint                      |
+| `/lang api set <name> <baseUrl> <model> [apiKey]`   | Save and activate an OpenAI-compatible endpoint (`$ENV_VAR` supported)                    |
+| `/lang api test [name]` / `/lang api remove <name>` | Test connectivity & latency, or delete a saved endpoint                                   |
+| `/lang model [model]`                               | Host `omp`/`pi` model override (`default` follows the session model)                      |
+| `/lang context on` \| `off`                         | Host-model translations with full session context (off by default)                        |
 
 ## Configuration
 
@@ -136,7 +158,23 @@ Settings persist in `~/.pi/agent/language-learn.json`.
   "check": "on",
   "tutor": true,
   "auto": false,
-  "context": false
+  "thinking": "off",
+  "style": "bilingual",
+  "context": false,
+  "activeEndpoint": "lmstudio",
+  "endpoints": {
+    "deepseek": {
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "$DEEPSEEK_API_KEY",
+      "model": "deepseek-chat",
+      "stripThinking": true
+    },
+    "lmstudio": {
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "qwen2.5-7b-instruct",
+      "stripThinking": true
+    }
+  }
 }
 ```
 

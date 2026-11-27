@@ -15,10 +15,28 @@ import type {
 } from '@earendil-works/pi-ai/compat'
 import { convertToLlm } from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
-import { resolveStoredModelReference } from './core.ts'
-import type { Config } from './core.ts'
+import {
+  extractOpenAiCompletionText,
+  extractOpenAiModelIds,
+  getActiveEndpoint,
+  hyMt3InferenceParams,
+  isHyMt3Model,
+  normalizeChatCompletionsUrl,
+  normalizeModelsUrl,
+  resolveEndpointApiKey,
+  resolveStoredModelReference
+} from './core.ts'
+import type { ApiEndpointConfig, Config } from './core.ts'
 
 export type ResolvedModel = NonNullable<ExtensionContext['model']>
+
+export type LlmTarget =
+  | { kind: 'endpoint'; name: string; endpoint: ApiEndpointConfig; modelId: string; label: string }
+  | { kind: 'host'; model: ResolvedModel; modelId: string; label: string }
+
+export type EndpointTestResult =
+  | { ok: true; latencyMs: number; reply: string }
+  | { ok: false; error: string }
 
 type StreamSimpleFn = (
   model: ResolvedModel,
@@ -165,6 +183,173 @@ export function resolveModel(ctx: ExtensionContext, cfg: Config): ResolvedModel 
     if (resolved.kind === 'found' || resolved.kind === 'needsAuth') return resolved.model
   }
   return ctx.model
+}
+
+/** Resolve either the active custom OpenAI-compatible endpoint or the host pi/omp model. */
+export function resolveLlmTarget(ctx: ExtensionContext, cfg: Config): LlmTarget | undefined {
+  const active = getActiveEndpoint(cfg)
+  if (active) {
+    return {
+      kind: 'endpoint',
+      name: active.name,
+      endpoint: active.endpoint,
+      modelId: active.endpoint.model,
+      label: `${active.name}/${active.endpoint.model}`
+    }
+  }
+  const model = resolveModel(ctx, cfg)
+  if (!model) return undefined
+  return {
+    kind: 'host',
+    model,
+    modelId: model.id,
+    label: `${model.provider}/${model.id}`
+  }
+}
+
+/** Run a completion against a standalone OpenAI-compatible `/chat/completions` endpoint. */
+export async function runEndpointLlm(
+  endpoint: ApiEndpointConfig,
+  prompt: string,
+  signal?: AbortSignal,
+  options?: {
+    maxTokens?: number
+    fetchImpl?: typeof fetch
+    env?: Record<string, string | undefined>
+  }
+): Promise<string | undefined> {
+  if (signal?.aborted) return undefined
+  const url = normalizeChatCompletionsUrl(endpoint.baseUrl)
+  if (!url) throw new Error('Endpoint baseUrl is empty')
+
+  const { apiKey, missingEnv } = resolveEndpointApiKey(endpoint.apiKey, options?.env ?? process.env)
+  if (missingEnv) {
+    throw new Error(`Missing environment variable ${missingEnv}`)
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...endpoint.headers
+  }
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+
+  const hyMt3Defaults = isHyMt3Model(endpoint.model)
+    ? hyMt3InferenceParams(endpoint.model)
+    : undefined
+
+  const body: Record<string, unknown> = {
+    ...hyMt3Defaults,
+    ...endpoint.extraBody,
+    model: endpoint.model,
+    messages: [{ role: 'user', content: prompt }],
+    stream: false
+  }
+  if (options?.maxTokens !== undefined && body.max_tokens === undefined) {
+    body.max_tokens = options.maxTokens
+  }
+
+  const fetchFn = options?.fetchImpl ?? fetch
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal
+  })
+
+  if (!res.ok) {
+    const snippet = (await res.text().catch(() => '')).trim().slice(0, 200)
+    throw new Error(`HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`)
+  }
+
+  const payload: unknown = await res.json()
+  return extractOpenAiCompletionText(payload, endpoint.stripThinking !== false)
+}
+
+/** Unified side-call runner supporting both custom OpenAI-compatible endpoints and host models. */
+export async function runTargetLlm(
+  ctx: ExtensionContext,
+  target: LlmTarget,
+  prompt: string,
+  signal?: AbortSignal,
+  fork?: ForkContext
+): Promise<string | undefined> {
+  if (target.kind === 'endpoint') {
+    return runEndpointLlm(target.endpoint, prompt, signal)
+  }
+  return runLlm(ctx, target.model, prompt, signal, fork)
+}
+
+/** Discover available model IDs from an OpenAI-compatible `GET /models` endpoint (e.g. LM Studio). */
+export async function fetchEndpointModels(
+  baseUrl: string,
+  apiKeyRaw?: string,
+  extraHeaders?: Record<string, string>,
+  options?: {
+    signal?: AbortSignal
+    timeoutMs?: number
+    fetchImpl?: typeof fetch
+    env?: Record<string, string | undefined>
+  }
+): Promise<string[]> {
+  const url = normalizeModelsUrl(baseUrl)
+  if (!url) return []
+
+  const { apiKey } = resolveEndpointApiKey(apiKeyRaw, options?.env ?? process.env)
+  const headers: Record<string, string> = { ...extraHeaders }
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? 5000)
+  const onAbort = () => controller.abort()
+  options?.signal?.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    const fetchFn = options?.fetchImpl ?? fetch
+    const res = await fetchFn(url, { method: 'GET', headers, signal: controller.signal })
+    if (!res.ok) return []
+    const payload: unknown = await res.json()
+    return extractOpenAiModelIds(payload)
+  } catch {
+    return []
+  } finally {
+    clearTimeout(timeout)
+    options?.signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/** Verify connectivity and measure round-trip latency for a standalone OpenAI-compatible endpoint. */
+export async function testEndpointConnection(
+  endpoint: ApiEndpointConfig,
+  options?: {
+    signal?: AbortSignal
+    timeoutMs?: number
+    fetchImpl?: typeof fetch
+    env?: Record<string, string | undefined>
+  }
+): Promise<EndpointTestResult> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? 15000)
+  const onAbort = () => controller.abort()
+  options?.signal?.addEventListener('abort', onAbort, { once: true })
+  const started = Date.now()
+  const testPrompt = isHyMt3Model(endpoint.model)
+    ? '将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nReady.'
+    : 'Reply with OK.'
+  try {
+    const reply = await runEndpointLlm(endpoint, testPrompt, controller.signal, {
+      maxTokens: 16,
+      fetchImpl: options?.fetchImpl,
+      env: options?.env
+    })
+    if (!reply) return { ok: false, error: 'Empty response from endpoint' }
+    return { ok: true, latencyMs: Date.now() - started, reply }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return { ok: false, error: message }
+  } finally {
+    clearTimeout(timeout)
+    options?.signal?.removeEventListener('abort', onAbort)
+  }
 }
 
 /** Run a single-prompt completion; with `fork`, replay the session prefix first. */

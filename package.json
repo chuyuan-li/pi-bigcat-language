@@ -1,5 +1,5 @@
 {
-  "name": "pi-language-tutor",
+  "name": "pi-bigcat-language",
   "version": "0.5.1",
   "description": "Pi extension for learning a foreign language while coding: background writing feedback (spelling, grammar, natural phrasing) on your prompts and bilingual translation of assistant responses",
   "type": "module",
@@ -43,7 +43,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mackt/pi-language-tutor.git"
+    "url": "git+https://github.com/chuyuan-li/pi-bigcat-language.git"
   },
   "dependencies": {
     "glimpseui": "^0.8.1",

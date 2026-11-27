@@ -61,11 +61,26 @@ ln -s "$(pwd)/pi-language-tutor" ~/.pi/agent/extensions/pi-language-tutor
 
 Writing tutor 教过的单词会自动保存。运行 `/flashcards`，像用 Anki 一样复习；FSRS 会安排每张卡片再次出现的时间。
 
-### 🌐 双语卡片
+### 🌐 双语卡片 & Thinking 思考译文
 
-agent 回复后按 `alt+t`（macOS 上是 ⌥T）或运行 `/translate`。每个段落下面紧跟译文——沉浸式翻译风格，短代码块原样保留。
+agent 回复后按 `alt+t`（macOS 上是 ⌥T）或运行 `/translate`。每个段落下面紧跟译文——沉浸式翻译风格，短代码块原样保留（也可通过 `/lang style translated` 切换为仅显示译文）。
+
+想同时翻译模型的 `thinking` 思考过程（纯翻译、不带语法讲解）？运行 `/lang thinking final`（仅最终回复）或 `/lang thinking all`（每轮都译，包含 `omp` / `pi` 中间调用工具时的思考过程），也可以随时手动运行 `/translate thinking`。
 
 <img src="https://raw.githubusercontent.com/mackt/pi-language-tutor/main/docs/bilingual-card.png" width="720" alt="双语卡片：每个英文段落后跟中文译文" />
+
+### ⚡ 独立 OpenAI 兼容 API（DeepSeek、LM Studio、Ollama…）
+
+扩展默认复用宿主 `omp`/`pi` 的模型。如果想把翻译与检查单独走便宜 API 或本地 LM Studio（不污染宿主模型列表），直接运行 `/lang api` 打开交互向导（内置 DeepSeek、支持自动拉取 `GET /v1/models` 的 LM Studio/Ollama 模板及连通性测试），或一行命令配置：
+
+```text
+/lang api set deepseek https://api.deepseek.com/v1 deepseek-chat $DEEPSEEK_API_KEY
+/lang api set lmstudio http://127.0.0.1:1234/v1 hy-mt3-1.8b
+/lang api test
+/lang api host
+```
+
+当选中 **腾讯 Hy-MT3 系列**模型（如 `hy-mt3-1.8b`、`Hy-MT3-7B`、`Hy-MT3-30B-A3B`）时，翻译会自动路由到 Hy-MT3 官方提示词体系（使用完整语种全称、以官方 `Delimiters` 分隔符替代脆弱的 JSON 分段，并自动应用官方推荐解码参数）；其他模型保持默认翻译提示词。
 
 ## 快速上手
 
@@ -110,19 +125,26 @@ agent 回复后按 `alt+t`（macOS 上是 ⌥T）或运行 `/translate`。每个
 
 输入 `/lang` 打开交互菜单，或直接用命令：
 
-| 命令                                   | 作用                                                            |
-| -------------------------------------- | --------------------------------------------------------------- |
-| `/translate` 或 `alt+t`                | 翻译上一条 assistant 回复                                       |
-| `/flashcards`                          | 复习 Writing tutor 自动捕获的记忆卡片                           |
-| `/lang`                                | 交互式设置菜单                                                  |
-| `/lang check off` \| `on` \| `context` | 检查与辅导模式（`context` 能看到会话；`/lang on`/`off` 仍可用） |
-| `/lang tutor on` \| `off`              | 单独开关写作辅导                                                |
-| `/lang auto on` \| `off`               | 自动翻译每轮最终回复                                            |
-| `/lang native <code>`                  | 母语——译文与讲解语言（`zh-CN`、`ja`…）                          |
-| `/lang learning <code>`                | 正在练习的语言（`en`、`fr`…）                                   |
-| `/lang model [model]`                  | 本扩展使用的模型                                                |
-| `/lang model default`                  | 跟随会话模型                                                    |
-| `/lang context on` \| `off`            | 翻译时携带完整会话上下文（默认关闭）                            |
+| 命令                                                | 作用                                                               |
+| --------------------------------------------------- | ------------------------------------------------------------------ |
+| `/translate` 或 `alt+t`                             | 翻译上一条 assistant 回复（若已开启 thinking，同步翻译思考过程）   |
+| `/translate thinking`                               | 手动仅翻译上一条 assistant 的 thinking 思考过程                    |
+| `/flashcards`                                       | 复习 Writing tutor 自动捕获的记忆卡片                              |
+| `/lang`                                             | 交互式设置菜单                                                     |
+| `/lang check off` \| `on` \| `context`              | 检查与辅导模式（`context` 能看到会话；`/lang on`/`off` 仍可用）    |
+| `/lang tutor on` \| `off`                           | 单独开关写作辅导                                                   |
+| `/lang input on` \| `off`                           | 将母语输入先翻译成目标语言再发给模型（终端保留原文与译文对照）     |
+| `/lang auto on` \| `off`                            | 自动翻译每轮最终回复                                               |
+| `/lang thinking off` \| `final` \| `all`            | 自动翻译 thinking（纯翻译：`final` 仅最终回复，`all` 包含中间轮）  |
+| `/lang style bilingual` \| `translated`             | 回复译文样式：双语对照 / 仅译文                                    |
+| `/lang native <code>`                               | 母语——译文与讲解语言（`zh-CN`、`ja`…）                             |
+| `/lang learning <code>`                             | 正在练习的语言（`en`、`fr`…）                                      |
+| `/lang api`                                         | 打开独立 API 配置向导（DeepSeek、LM Studio、Ollama、自定义、测速） |
+| `/lang api host` \| `<name>`                        | 在宿主 `omp`/`pi` 模型与已保存的独立 API 之间切换                  |
+| `/lang api set <name> <baseUrl> <model> [apiKey]`   | 保存并启用 OpenAI 兼容接口（Key 支持 `$ENV_VAR` 引用环境变量）     |
+| `/lang api test [name]` / `/lang api remove <name>` | 测试接口连通性与延迟，或删除已保存的接口                           |
+| `/lang model [model]`                               | 宿主 `omp`/`pi` 模型覆盖（`default` 跟随会话模型）                 |
+| `/lang context on` \| `off`                         | 宿主模型翻译时携带完整会话上下文（默认关闭）                       |
 
 ## 配置
 
@@ -136,7 +158,23 @@ agent 回复后按 `alt+t`（macOS 上是 ⌥T）或运行 `/translate`。每个
   "check": "on",
   "tutor": true,
   "auto": false,
-  "context": false
+  "thinking": "off",
+  "style": "bilingual",
+  "context": false,
+  "activeEndpoint": "lmstudio",
+  "endpoints": {
+    "deepseek": {
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "$DEEPSEEK_API_KEY",
+      "model": "deepseek-chat",
+      "stripThinking": true
+    },
+    "lmstudio": {
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "qwen2.5-7b-instruct",
+      "stripThinking": true
+    }
+  }
 }
 ```
 
